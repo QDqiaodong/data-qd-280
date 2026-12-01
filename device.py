@@ -29,8 +29,11 @@ _MAX_BACKUPS = 2
 _MAX_RESERVE = 32
 _LOG_MAGIC = b'GLOG'
 _GROUP_MAGIC = b'GRP1'
+_JOURNAL_MAGIC = b'MJRN'
+_MIRROR_MAP_MAGIC = b'MMAP'
 _NAME_RE = re.compile(r'[A-Za-z0-9_-]{1,32}\Z')
 _LOG_COMPACT_BYTES = 32 * 1024
+_MIRROR_MAP = struct.Struct('!4sII32s')
 
 
 class DeviceError(IOError):
@@ -43,6 +46,10 @@ class DeviceBusy(RuntimeError):
 
 class BackupOverflow(DeviceError):
     """A barrier changed more retained sectors than a backup reserved."""
+
+
+class MirrorNotReady(DeviceError):
+    """The mirror cannot confirm a sector still holds the committed value."""
 
 
 class _BackupHandle:
@@ -428,10 +435,18 @@ class DeviceGroup:
     request only waits for earlier accepted requests whose member sets
     intersect its own; disjoint requests run in parallel.  A successful group
     barrier is durable for every selected member before any caller sees it.
+
+    One member may additionally carry a local mirror: a fixed-size raw
+    sector image rebuilt online from the committed view.  Sectors whose
+    mirror bytes are confirmed current can be served from the mirror with
+    ``read_mirror``; a barrier with ``require_mirror=True`` is admitted only
+    when the whole mirror is confirmed and then keeps the mirror in lockstep
+    with the barrier's durable result.
     """
 
     def __init__(self, members, *, state_dir, sectors, sector_size,
-                 queue_limit=32, on_checkpoint=None):
+                 queue_limit=32, on_checkpoint=None, mirror=None,
+                 on_mirror_checkpoint=None):
         if not isinstance(members, dict) or not 1 <= len(members) <= _MAX_MEMBERS:
             raise ValueError('members must be a mapping of 1 to 8 names')
         names, paths = [], []
@@ -453,6 +468,25 @@ class DeviceGroup:
             raise ValueError('queue_limit out of range')
         if on_checkpoint is not None and not callable(on_checkpoint):
             raise ValueError('on_checkpoint must be callable')
+        if on_mirror_checkpoint is not None and not callable(on_mirror_checkpoint):
+            raise ValueError('on_mirror_checkpoint must be callable')
+        mirror_member, mirror_path = None, None
+        if mirror is not None:
+            if not isinstance(mirror, (list, tuple)) or len(mirror) != 2:
+                raise ValueError('mirror must be a (member, path) pair')
+            mirror_member, mirror_path = mirror
+            if not isinstance(mirror_member, str) or mirror_member not in members:
+                raise ValueError('mirror member must be one of the group members')
+            if not isinstance(mirror_path, (str, Path)) or not str(mirror_path):
+                raise ValueError('invalid mirror path')
+            mirror_path = Path(mirror_path)
+            mirror_abs = Path(os.path.abspath(str(mirror_path)))
+            member_abs = {Path(os.path.abspath(str(path))) for path in paths}
+            if mirror_abs in member_abs:
+                raise ValueError('mirror path must differ from every member path')
+            state_root = Path(os.path.abspath(str(state_dir)))
+            if mirror_abs == state_root or state_root in mirror_abs.parents:
+                raise ValueError('mirror path must be outside state_dir')
 
         self._names = tuple(sorted(names))
         self._paths = {name: Path(members[name]) for name in names}
@@ -461,6 +495,9 @@ class DeviceGroup:
         self._sector_size = sector_size
         self._queue_limit = queue_limit
         self._on_checkpoint = on_checkpoint
+        self._mirror_member = mirror_member
+        self._mirror_path = mirror_path
+        self._on_mirror_checkpoint = on_mirror_checkpoint
         self._closed = False
         self._closing = False
 
@@ -488,6 +525,19 @@ class DeviceGroup:
         self._log_file = None
         # Unfinished point-in-time backups (at most _MAX_BACKUPS at a time).
         self._backups = []
+        # Optional mirror of one member: a raw sector image plus the set of
+        # sectors whose mirror bytes are confirmed to equal the current
+        # committed value.  ``_mirror_dirty`` tracks sectors evicted from the
+        # confirmed set by an in-flight ordinary barrier until it publishes.
+        self._mirror_file = None
+        self._mirror_confirmed = set()
+        self._mirror_dirty = set()
+        self._mirror_first_enable = False
+        self._config_encoded = None
+        self._rebuild_running = False
+        self._mirror_executor = (
+            ThreadPoolExecutor(max_workers=1)
+            if self._mirror_member is not None else None)
 
         self._state_dir.mkdir(parents=True, exist_ok=True)
         if not self._state_dir.is_dir():
@@ -503,9 +553,13 @@ class DeviceGroup:
         try:
             self._open_members()
             self._open_state()
+            self._open_mirror()
             self._recover()
+            self._resolve_mirror_journal()
         except BaseException:
             self._executor.shutdown(wait=False)
+            if self._mirror_executor is not None:
+                self._mirror_executor.shutdown(wait=False)
             self._shutdown_files()
             fcntl.flock(self._lock_fd, fcntl.LOCK_UN)
             os.close(self._lock_fd)
@@ -527,24 +581,88 @@ class DeviceGroup:
 
     def _open_state(self):
         config_path = self._state_dir / 'group.json'
-        payload = {
+        base_payload = {
             'version': 1,
             'members': [[name, str(self._paths[name])] for name in self._names],
             'sectors': self._sectors,
             'sector_size': self._sector_size,
         }
-        encoded = json.dumps(payload, sort_keys=True).encode('utf-8')
+        payload = dict(base_payload)
+        if self._mirror_member is not None:
+            payload['mirror'] = [self._mirror_member, str(self._mirror_path)]
+        self._config_encoded = json.dumps(payload, sort_keys=True).encode('utf-8')
         if config_path.exists():
             try:
                 existing = json.loads(config_path.read_text('utf-8'))
             except (OSError, ValueError) as exc:
                 raise DeviceError('group state is unreadable') from exc
-            if existing != payload:
+            if existing == payload:
+                self._mirror_first_enable = False
+            elif self._mirror_member is not None and existing == base_payload:
+                # Enabling the mirror for the first time on a group that
+                # already has history: the mirror image must not exist yet.
+                self._mirror_first_enable = True
+            else:
                 raise DeviceError('group configuration does not match stored state')
         else:
-            self._atomic_write_state(config_path, encoded)
+            self._mirror_first_enable = self._mirror_member is not None
+            if not self._mirror_first_enable:
+                self._atomic_write_state(config_path, self._config_encoded)
+        # When the mirror is enabled for the first time the configuration is
+        # only persisted after the mirror image and its map exist, so a stored
+        # mirror configuration always has its files in place.
         log_path = self._state_dir / 'group.log'
         self._log_file = log_path.open('r+b') if log_path.exists() else log_path.open('x+b')
+
+    def _write_group_config(self):
+        self._atomic_write_state(self._state_dir / 'group.json',
+                                 self._config_encoded)
+
+    def _open_mirror(self):
+        if self._mirror_member is None:
+            return
+        path = self._mirror_path
+        if self._mirror_first_enable:
+            if path.exists():
+                raise DeviceError('mirror image path already exists')
+            path.parent.mkdir(parents=True, exist_ok=True)
+            # The mirror starts as a fixed-size all-zero raw sector image;
+            # nothing is copied and no sector is confirmed yet.
+            self._mirror_file = path.open('x+b')
+            try:
+                fcntl.flock(self._mirror_file.fileno(),
+                            fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                self._mirror_file.close()
+                self._mirror_file = None
+                raise DeviceError('mirror image is already in use')
+            try:
+                self._mirror_file.truncate(self._sectors * self._sector_size)
+                self._mirror_file.flush()
+                os.fsync(self._mirror_file.fileno())
+            except BaseException:
+                self._mirror_file.close()
+                self._mirror_file = None
+                raise
+            _fsync_dir(path.parent)
+            self._mirror_confirmed = set()
+            self._persist_mirror_map()
+            self._write_group_config()
+            return
+        try:
+            self._mirror_file = path.open('r+b')
+        except FileNotFoundError:
+            raise DeviceError('mirror image is missing') from None
+        try:
+            fcntl.flock(self._mirror_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            self._mirror_file.close()
+            self._mirror_file = None
+            raise DeviceError('mirror image is already in use')
+        expected = self._sectors * self._sector_size
+        if os.fstat(self._mirror_file.fileno()).st_size != expected:
+            raise DeviceError('mirror image size does not match group geometry')
+        self._mirror_confirmed = self._load_mirror_map()
 
     def _atomic_write_state(self, path, body):
         tmp = path.with_name(path.name + '.tmp')
@@ -554,6 +672,157 @@ class DeviceGroup:
             os.fsync(handle.fileno())
         os.replace(tmp, path)
         _fsync_dir(path.parent)
+
+    # ---------------------------------------------------------- mirror state
+
+    def _persist_mirror_map(self):
+        # Rewrite the confirmed-sector bitmap atomically.  Called with the
+        # group lock held whenever other requests may be running.
+        bitmap = bytearray((self._sectors + 7) // 8)
+        for sector in self._mirror_confirmed:
+            bitmap[sector >> 3] |= 1 << (sector & 7)
+        header = _MIRROR_MAP.pack(
+            _MIRROR_MAP_MAGIC, self._sectors, self._sector_size,
+            self._mirror_member.encode('ascii').ljust(32, b'\x00'))
+        body = header + bytes(bitmap)
+        try:
+            self._atomic_write_state(self._state_dir / 'mirror.map',
+                                     body + sha256(body).digest())
+        except OSError as exc:
+            raise DeviceError(str(exc)) from exc
+
+    def _load_mirror_map(self):
+        path = self._state_dir / 'mirror.map'
+        try:
+            data = path.read_bytes()
+        except OSError as exc:
+            raise DeviceError('mirror map is unreadable') from exc
+        bitmap_len = (self._sectors + 7) // 8
+        if len(data) != _MIRROR_MAP.size + bitmap_len + 32:
+            raise DeviceError('mirror map is corrupt')
+        magic, sectors, sector_size, raw_name = _MIRROR_MAP.unpack_from(data)
+        name = raw_name.split(b'\x00', 1)[0].decode('ascii')
+        if (magic != _MIRROR_MAP_MAGIC or sectors != self._sectors
+                or sector_size != self._sector_size
+                or name != self._mirror_member):
+            raise DeviceError('mirror map does not match group configuration')
+        if sha256(data[:-32]).digest() != data[-32:]:
+            raise DeviceError('mirror map is corrupt')
+        bitmap = data[_MIRROR_MAP.size:-32]
+        return {sector for sector in range(self._sectors)
+                if bitmap[sector >> 3] & (1 << (sector & 7))}
+
+    def _write_mirror_journal(self, epoch, blocks):
+        # Journal a dual-copy barrier's mirror update before the group
+        # decision so recovery can replay or discard it in lockstep with the
+        # member frames.  The rename makes the journal appear atomically.
+        header = FRAME.pack(_JOURNAL_MAGIC, epoch, len(blocks))
+        chain = sha256(header)
+        parts = [header]
+        for address in sorted(blocks):
+            entry = ADDRESS.pack(address) + blocks[address]
+            parts.append(entry)
+            chain.update(entry)
+        parts.append(chain.digest())
+        tmp = self._state_dir / 'mirror.journal.tmp'
+        with tmp.open('w+b') as handle:
+            handle.write(b''.join(parts))
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, self._state_dir / 'mirror.journal')
+        _fsync_dir(self._state_dir)
+
+    def _read_mirror_journal(self):
+        path = self._state_dir / 'mirror.journal'
+        try:
+            data = path.read_bytes()
+        except OSError as exc:
+            raise DeviceError('mirror journal is unreadable') from exc
+        if len(data) < FRAME.size + 32:
+            raise DeviceError('mirror journal is corrupt')
+        magic, epoch, count = FRAME.unpack_from(data)
+        if magic != _JOURNAL_MAGIC or not 0 < count <= self._sectors:
+            raise DeviceError('mirror journal is corrupt')
+        blocks = {}
+        chain = sha256(data[:FRAME.size])
+        pos = FRAME.size
+        for _ in range(count):
+            entry = data[pos:pos + ADDRESS.size + self._sector_size]
+            if len(entry) != ADDRESS.size + self._sector_size:
+                raise DeviceError('mirror journal is corrupt')
+            address = ADDRESS.unpack_from(entry)[0]
+            if address >= self._sectors or address in blocks:
+                raise DeviceError('mirror journal is corrupt')
+            blocks[address] = entry[ADDRESS.size:]
+            chain.update(entry)
+            pos += ADDRESS.size + self._sector_size
+        digest = data[pos:pos + 32]
+        if len(digest) != 32 or pos + 32 != len(data) or chain.digest() != digest:
+            raise DeviceError('mirror journal is corrupt')
+        return epoch, blocks
+
+    def _delete_mirror_journal(self):
+        try:
+            os.unlink(str(self._state_dir / 'mirror.journal'))
+        except FileNotFoundError:
+            pass
+        _fsync_dir(self._state_dir)
+
+    def _apply_mirror_blocks(self, blocks):
+        fd = self._mirror_file.fileno()
+        try:
+            for sector, body in sorted(blocks.items()):
+                os.pwrite(fd, body, sector * self._sector_size)
+            os.fsync(fd)
+        except OSError as exc:
+            raise DeviceError(str(exc)) from exc
+
+    def _resolve_mirror_journal(self):
+        """Reconcile a leftover dual-copy barrier journal.
+
+        Runs at open (after member recovery) and at clean close.  A journal
+        whose epoch was never decided is dropped: the mirror image is only
+        written after the decision, so it still holds the pre-barrier bytes
+        and every confirmed sector stays valid.  A decided journal is
+        reconciled sector by sector against the committed view: matching
+        sectors are (re)applied to the image, while sectors the committed
+        view no longer agrees with leave the confirmed set until a rebuild
+        re-verifies them.
+        """
+        if self._mirror_member is None:
+            return
+        for stray in ('mirror.journal.tmp', 'mirror.map.tmp'):
+            try:
+                os.unlink(str(self._state_dir / stray))
+            except FileNotFoundError:
+                pass
+        path = self._state_dir / 'mirror.journal'
+        if not path.exists():
+            return
+        epoch, blocks = self._read_mirror_journal()
+        member = self._mirror_member
+        current = self._epoch[member]
+        if epoch == current + 1:
+            pass
+        elif epoch == current:
+            zero = bytes(self._sector_size)
+            stable = self._stable[member]
+            matched = {}
+            stale = []
+            for sector, body in blocks.items():
+                if stable.get(sector, zero) == body:
+                    matched[sector] = body
+                else:
+                    stale.append(sector)
+            if matched:
+                self._apply_mirror_blocks(matched)
+            if stale:
+                for sector in stale:
+                    self._mirror_confirmed.discard(sector)
+                self._persist_mirror_map()
+        else:
+            raise DeviceError('mirror journal does not match group state')
+        self._delete_mirror_journal()
 
     # -------------------------------------------------------------- recovery
 
@@ -903,15 +1172,126 @@ class DeviceGroup:
             return tuple(self._stable[member].get(sector, bytes(self._sector_size))
                          for member, sector in requests)
 
-    def flush(self, names):
+    def flush(self, names, *, require_mirror=False):
         if not isinstance(names, (list, tuple)) or not 1 <= len(names) <= _MAX_MEMBERS:
             raise ValueError('expected 1 to 8 member names')
         if len(set(names)) != len(names):
             raise ValueError('duplicate member in barrier')
         for name in names:
             self._check_member(name)
+        if type(require_mirror) is not bool:
+            raise ValueError('require_mirror must be a boolean')
+        if require_mirror and (self._mirror_member is None
+                               or self._mirror_member not in names):
+            raise ValueError('require_mirror barrier must include the mirrored member')
         ordered = tuple(sorted(names))
-        return self._accept(ordered, self._do_flush, ordered)
+        return self._accept(ordered, self._do_flush, ordered, require_mirror)
+
+    def rebuild_mirror(self, member, *, limit=32):
+        """Rebuild one batch of the local mirror from the committed view.
+
+        Each step confirms up to ``limit`` of the lowest-numbered sectors
+        whose mirror bytes are not yet known to equal the source member's
+        current committed value.  Steps run on the mirror's own worker: they
+        never occupy a request queue slot and never block foreground
+        requests.  Only one step may be in flight; a concurrent call raises
+        ``DeviceBusy`` synchronously.
+        """
+        self._check_member(member)
+        if self._mirror_member is None or member != self._mirror_member:
+            raise ValueError('member has no mirror in this group')
+        if type(limit) is not int or not 1 <= limit <= 32:
+            raise ValueError('limit must be an integer from 1 to 32')
+        with self._lock:
+            if self._closing or self._closed:
+                raise DeviceError('group is closing')
+            if self._rebuild_running:
+                raise DeviceBusy('a mirror rebuild step is already in progress')
+            self._rebuild_running = True
+        try:
+            future = self._mirror_executor.submit(self._rebuild_step, member, limit)
+        except BaseException:
+            with self._lock:
+                self._rebuild_running = False
+            raise
+
+        def release(_future):
+            with self._lock:
+                self._rebuild_running = False
+
+        future.add_done_callback(release)
+        return future
+
+    def _rebuild_step(self, member, limit):
+        zero = bytes(self._sector_size)
+        with self._lock:
+            if member in self._failed:
+                raise DeviceError('member requires reopen after failed barrier')
+            candidates = []
+            captured = {}
+            for sector in range(self._sectors):
+                if sector not in self._mirror_confirmed:
+                    candidates.append(sector)
+                    captured[sector] = self._stable[member].get(sector, zero)
+                    if len(candidates) == limit:
+                        break
+        if not candidates:
+            return {'copied': 0, 'remaining': 0}
+        if self._on_mirror_checkpoint is not None:
+            try:
+                self._on_mirror_checkpoint('after_capture', member, tuple(candidates))
+            except Exception as exc:
+                raise DeviceError(f'mirror checkpoint failed: {exc}') from exc
+        try:
+            self._apply_mirror_blocks(captured)
+        except OSError as exc:
+            raise DeviceError(str(exc)) from exc
+        with self._lock:
+            if member in self._failed:
+                raise DeviceError('member requires reopen after failed barrier')
+            copied = 0
+            for sector in candidates:
+                # Only sectors whose committed value still equals the
+                # captured bytes may become readable; anything changed or
+                # invalidated since the capture is left for a later step.
+                if sector in self._mirror_dirty:
+                    continue
+                if self._stable[member].get(sector, zero) != captured[sector]:
+                    continue
+                self._mirror_confirmed.add(sector)
+                copied += 1
+            if copied:
+                self._persist_mirror_map()
+            remaining = self._sectors - len(self._mirror_confirmed)
+        return {'copied': copied, 'remaining': remaining}
+
+    def read_mirror(self, member, sector):
+        """Read one sector from the mirror image.
+
+        The future fails with ``MirrorNotReady`` unless the group can confirm
+        the mirror bytes still hold the current committed value.
+        """
+        self._check_member(member)
+        if self._mirror_member is None or member != self._mirror_member:
+            raise ValueError('member has no mirror in this group')
+        if type(sector) is not int or not 0 <= sector < self._sectors:
+            raise ValueError('sector out of bounds')
+        return self._accept((member,), self._do_read_mirror, member, sector)
+
+    def _do_read_mirror(self, member, sector):
+        with self._lock:
+            if member in self._failed:
+                raise DeviceError('member requires reopen after failed barrier')
+            if sector not in self._mirror_confirmed:
+                raise MirrorNotReady('mirror sector is not confirmed current')
+        try:
+            data = os.pread(self._mirror_file.fileno(), self._sector_size,
+                            sector * self._sector_size)
+        except OSError as exc:
+            raise DeviceError(str(exc)) from exc
+        if len(data) != self._sector_size:
+            raise DeviceError('mirror image is unreadable')
+        return data
 
     def begin_backup(self, names, *, reserve_sectors=32):
         """Capture a consistent committed snapshot for later batch delivery.
@@ -978,10 +1358,15 @@ class DeviceGroup:
             if handle._overflowed():
                 handle._terminate(_BackupHandle.OVERFLOW)
 
-    def _do_flush(self, names):
+    def _do_flush(self, names, require_mirror):
+        mirror = self._mirror_member
         with self._lock:
             if set(names) & self._failed:
                 raise DeviceError('member requires reopen after failed barrier')
+            if require_mirror and len(self._mirror_confirmed) != self._sectors:
+                # Refused before any staging is consumed: no epoch moves and
+                # no member is left needing recovery.
+                raise MirrorNotReady('mirror is not fully synchronized')
             snapshots = {}
             for name in names:
                 if self._pending[name]:
@@ -991,8 +1376,27 @@ class DeviceGroup:
             with self._lock:
                 return {name: self._epoch[name] for name in names}
         changed = tuple(sorted(snapshots))
+        mirror_blocks = snapshots.get(mirror) if require_mirror else None
+        dirtied = ()
+        if not require_mirror and mirror is not None and mirror in snapshots:
+            dirtied = tuple(snapshots[mirror])
         try:
+            if dirtied:
+                # An ordinary barrier never waits for the mirror: sectors it
+                # overwrites leave the confirmed set (durably, before the
+                # group decision) and a later rebuild re-confirms them.
+                with self._lock:
+                    self._mirror_dirty.update(dirtied)
+                    removed = False
+                    for sector in dirtied:
+                        if sector in self._mirror_confirmed:
+                            self._mirror_confirmed.discard(sector)
+                            removed = True
+                    if removed:
+                        self._persist_mirror_map()
             prepared_digests = self._prepare(changed, snapshots)
+            if mirror_blocks is not None:
+                self._write_mirror_journal(self._epoch[mirror] + 1, mirror_blocks)
             if self._on_checkpoint is not None:
                 self._on_checkpoint('after_prepare', changed)
             # The log entry makes the decision durable; advancing the in-memory
@@ -1003,6 +1407,9 @@ class DeviceGroup:
                 self._on_checkpoint('after_decision', changed)
             self._commit_trailers(changed, prepared_digests)
         except BaseException:
+            if dirtied:
+                with self._lock:
+                    self._mirror_dirty.difference_update(dirtied)
             self._mark_failed(names)
             raise
         with self._lock:
@@ -1011,7 +1418,20 @@ class DeviceGroup:
             self._apply_view_to_backups(changed, snapshots)
             for name in changed:
                 self._stable[name].update(snapshots[name])
-            return {name: self._epoch[name] for name in names}
+            if dirtied:
+                self._mirror_dirty.difference_update(dirtied)
+            result = {name: self._epoch[name] for name in names}
+        if mirror_blocks is not None:
+            # A dual-copy barrier only succeeds once the physical mirror
+            # also holds this barrier's committed bytes; the journal covers
+            # a process exit anywhere in between.
+            try:
+                self._apply_mirror_blocks(mirror_blocks)
+                self._delete_mirror_journal()
+            except BaseException:
+                self._mark_failed(names)
+                raise
+        return result
 
     # ------------------------------------------------------------- durability
 
@@ -1214,6 +1634,12 @@ class DeviceGroup:
             except OSError:
                 pass
         self._files.clear()
+        if self._mirror_file is not None:
+            try:
+                self._mirror_file.close()
+            except OSError:
+                pass
+            self._mirror_file = None
         if self._log_file is not None:
             try:
                 self._log_file.close()
@@ -1227,6 +1653,9 @@ class DeviceGroup:
                 return
             self._closing = True
         self._executor.shutdown(wait=True)
+        # An in-flight mirror rebuild step finishes before the group closes.
+        if self._mirror_executor is not None:
+            self._mirror_executor.shutdown(wait=True)
         # Unfinished backups die with the group; fully delivered handles keep
         # their completed state.  Closing does not wait for any receiver.
         with self._lock:
@@ -1238,6 +1667,7 @@ class DeviceGroup:
                     self._finalize_member(name)
             if self._log_file is not None:
                 self._compact_log_locked()
+            self._resolve_mirror_journal()
         finally:
             self._shutdown_files()
             fcntl.flock(self._lock_fd, fcntl.LOCK_UN)

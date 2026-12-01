@@ -97,6 +97,46 @@ else:
 
 `close()` ends an unfinished backup early and returns its slot immediately (it is idempotent); reading from a closed handle then raises `DeviceError`. Closing the group terminates every unfinished backup without waiting for a receiver, while handles already fully delivered stay completed. Handles are valid only while the group stays open — after a process exit the caller reopens the group and takes a new snapshot.
 
+### Mirroring one member online
+
+`DeviceGroup(members, ..., mirror=('east', mirror_path), on_mirror_checkpoint=None)` attaches one optional local mirror to an existing member. The mirror is a fixed-size raw sector image — `sectors * sector_size` bytes, sector N at offset `N * sector_size` — created all-zero on first enable. First enable requires the mirror path to not exist yet; the path must differ from every member path and live outside `state_dir`. The configuration is recorded in the group state, so later opens must pass the same `mirror` pair (a different or missing pair is rejected). The group holds the image exclusively while open; its persistent bookkeeping (a confirmed-sector bitmap, plus a small journal for dual-copy barriers) lives in `state_dir` under the same 4 MiB running / 64 KiB clean-shutdown budgets, and no foreground write history is retained to maintain it.
+
+`rebuild_mirror(member, *, limit=32)` confirms up to `limit` of the lowest-numbered not-yet-confirmed sectors per step and resolves to `{'copied': n, 'remaining': r}`. Steps run on the mirror's own worker — they never occupy a request queue slot and never block foreground reads, writes or barriers, even ones touching the source member — and they never advance an epoch. Only one step is in flight at a time; a concurrent call raises `DeviceBusy` synchronously. `on_mirror_checkpoint('after_capture', member, sectors)` fires after a step has captured its batch from the committed view; sectors committed differently since the capture are simply left unconfirmed for a later step, and a callback `OSError` fails only that step — already confirmed sectors stay readable and the source member is unaffected. Confirmed progress survives clean closes and process restarts.
+
+`read_mirror(member, sector)` follows the source member's normal request order and serves the sector from the mirror image, but only while the group can confirm those bytes still equal the current committed value; otherwise the future fails with `MirrorNotReady` (a `DeviceError`) — matching file bytes alone never make a sector readable, and there is no silent fallback to the source disk. Ordinary barriers keep their existing durability promises: sectors they overwrite leave the confirmed set before the new values are published, and become readable again only after a rebuild step re-confirms them.
+
+`flush(names, require_mirror=True)` is the critical path: when the barrier gets its turn it is admitted only if every mirror sector is confirmed current — otherwise its future fails with `MirrorNotReady` before any staging is consumed, without moving an epoch or quarantining a member (empty barriers are checked too). Once admitted, the barrier succeeds only after the physical mirror also holds this barrier's committed bytes, using the same `after_prepare`/`after_decision` interruption boundaries: an exit before the decision restores members and mirror to the pre-barrier state, an exit after the decision replays the mirror journal on reopen so the mirror lands in lockstep with the members — no manual rebuild needed for that write.
+
+```python
+from device import DeviceGroup, MirrorNotReady
+
+with DeviceGroup(members, state_dir=f'{tmp}/state',
+                 sectors=64, sector_size=4096,
+                 mirror=('east', f'{tmp}/east.mirror')) as group:
+    # rebuild online while ordinary traffic continues
+    step = group.rebuild_mirror('east', limit=32)
+    group.write('east', 3, b'data'.ljust(4096, b'_')).result()
+    group.flush(['east']).result()          # ordinary barrier, same promises
+    print(step.result())                    # {'copied': ..., 'remaining': ...}
+
+    group.write('east', 0, b'key'.ljust(4096, b'_')).result()
+    group.write('west', 0, b'key'.ljust(4096, b'_')).result()
+    try:
+        epochs = group.flush(['east', 'west'], require_mirror=True).result()
+    except MirrorNotReady:
+        # mirror still catching up: the staged writes are untouched, so
+        # rebuild the rest and retry (or commit with an ordinary barrier)
+        while group.rebuild_mirror('east').result()['remaining']:
+            pass
+        epochs = group.flush(['east', 'west'], require_mirror=True).result()
+
+    # served from the mirror only while confirmed current
+    try:
+        data = group.read_mirror('east', 0).result()
+    except MirrorNotReady:
+        data = group.read_committed('east', 0).result()
+```
+
 ### Errors and reopening
 
 If persistence or a checkpoint callback raises `OSError`, the barrier future raises `DeviceError` and the selected members enter a recovery-pending state. Every later request touching those members fails with `DeviceError` until the group is reopened; requests on the remaining members keep working, and members not involved in the failed barrier are not quarantined.
