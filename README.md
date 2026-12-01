@@ -137,6 +137,109 @@ with DeviceGroup(members, state_dir=f'{tmp}/state',
         data = group.read_committed('east', 0).result()
 ```
 
+### Tail quota and explicit reclaim
+
+A group may reserve a fixed tail budget for **one** member with
+`DeviceGroup(..., tail_quota=('east', 45056), on_reclaim_checkpoint=None)`.
+`limit_bytes` is an integer from 4096 to 1 GiB; the configuration is recorded in
+the group state and every later open must pass the same `tail_quota`. Quota
+enablement only happens when the group state is first created, but the member
+may be an existing image written by the standalone `Device`: at takeover the
+valid, complete `BLK1` prefix (geometry header plus all legacy frames) becomes
+the **protected prefix**. Its end offset and end epoch are persisted and stay
+fixed forever; those bytes are preserved verbatim and never count against the
+quota. The actual tail occupancy is the member image's logical length minus
+that fixed prefix length. Members and groups without `tail_quota` keep the
+original format and behaviour.
+
+A non-empty barrier appends the usual `GRP1` prepare frame and decision
+trailer to a quota member. When the barrier reaches its turn, the quota member
+with staged sectors needs
+
+```text
+88 + number_of_distinct_staged_sectors * (4 + sector_size)
+```
+
+additional bytes. The check runs after the `require_mirror=True` replica
+readiness verdict and **before** any staged sector is consumed or any frame is
+prepared; equality with the limit is admitted. On overflow the future fails
+with `TailQuotaExceeded` (a `DeviceError` subclass), the whole barrier is
+refused for every selected member, and their staging, committed values, epochs
+and mirror confirmation ranges are unchanged; no barrier checkpoint fires. A
+quota member with no staged write adds nothing. Disjoint members and barriers
+not touching the quota member follow the usual ordering rules.
+
+`reclaim_member('east')` returns a future and runs through the group queue in
+that member's request order (queue-full `DeviceBusy` and cancellation rules
+apply; a member without a quota raises `ValueError` synchronously). Reclaim
+uses only committed bytes and epochs; staging is left untouched and epochs do
+not move. Let `n` be the current epoch minus the protected prefix's end epoch
+and `d` the number of sectors whose current bytes differ from the protected
+prefix's final view (unwritten sectors count as all-zero). The rewritten
+`BLK1/FLSH` tail has exactly
+
+```text
+target = 44*n + (4 + sector_size) * max(n, d)      # 0 when n == 0
+```
+
+bytes: `n` chained legal frames with `max(n, d)` sector entries in total, so
+continuous epochs and every diverging current byte (including a restore to
+zero) survive and the standalone `Device` can read the result after a clean
+close. The future resolves to `{'before': <tail bytes before>, 'after': <target>}`;
+when nothing can be released (already at the compact target, or `n == 0`) it
+returns the same actual occupancy twice and does not fire the reclaim
+checkpoint. The rewrite is streamed and never buffers the protected prefix or
+the old tail; reclaim auxiliary files live next to the member image (a
+`reclaim-<member>.tail` candidate) plus a tiny checksummed
+`reclaim.journal` in `state_dir`, and all of them are removed when reclaim
+finishes or recovery runs. Their total logical size stays within
+`protected_prefix + target_tail + 4096` bytes.
+
+`on_reclaim_checkpoint(stage, member)` fires synchronously twice in a reclaim
+that actually releases space: `before_commit` once the complete candidate is
+ready but before the durable decision, and `after_commit` once the decision
+journal is durable but before the future returns. The callback may wait (park
+requests that overlap the member through the normal queue ordering), raise
+`OSError`, or end the process. A failure or exit before the decision keeps the
+original tail, commits and epochs; the future reports `DeviceError` and the
+same open group can read the old values and retry the reclaim. A failure
+between the durable decision and successful return (including an `OSError`
+from the `after_commit` callback or a process exit there) fails the future
+with `DeviceError`, poisons only that member until reopen, and leaves the
+decision plus candidate behind; reopening the group completes the decided
+shortening deterministically and repeatedly. Other members keep serving while
+a reclaim callback is parked.
+
+After a `TailQuotaExceeded`, the operational loop is therefore: reclaim the
+member, then retry the original barrier with its staging still in place; if a
+reclaim fails after its decision boundary, reopen the group with the same
+configuration first. `tail_quota_demo.py` is a runnable end-to-end example of
+the refusal → reclaim → retry flow, and `test_tail_quota.py` covers the
+acceptance scenarios including real child-process exits at both commit
+boundaries and the 4 MiB-prefix memory bound.
+
+```python
+from device import DeviceGroup, DeviceError, TailQuotaExceeded
+
+with DeviceGroup(members, state_dir=tmp / 'state', sectors=16,
+                 sector_size=4096,
+                 tail_quota=('east', 45056)) as group:
+    # ... stage writes and run barriers until a barrier is refused ...
+    try:
+        group.flush(['east', 'west']).result()
+    except TailQuotaExceeded:
+        # Staging, committed bytes and epochs are unchanged: reclaim east and
+        # retry the SAME barrier without restaging its writes.
+        print(group.reclaim_member('east').result())  # {'before': ..., 'after': ...}
+        epochs = group.flush(['east', 'west']).result()
+
+    # A before_commit OSError/exit leaves the group usable; retry reclaim in
+    # the same open group.  A failure after the durable reclaim decision
+    # (including an after_commit OSError) poisons the member: catch
+    # DeviceError, close, and reopen with the same tail_quota configuration,
+    # which completes the decided shortening before requests resume.
+```
+
 ### Errors and reopening
 
 If persistence or a checkpoint callback raises `OSError`, the barrier future raises `DeviceError` and the selected members enter a recovery-pending state. Every later request touching those members fails with `DeviceError` until the group is reopened; requests on the remaining members keep working, and members not involved in the failed barrier are not quarantined.
@@ -169,6 +272,7 @@ python3 -m venv .venv
 .venv/bin/python -m pip check
 .venv/bin/python -B -m unittest -v
 .venv/bin/python -B demo.py
+.venv/bin/python -B tail_quota_demo.py
 ```
 
 ```text

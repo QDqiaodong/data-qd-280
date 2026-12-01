@@ -31,9 +31,19 @@ _LOG_MAGIC = b'GLOG'
 _GROUP_MAGIC = b'GRP1'
 _JOURNAL_MAGIC = b'MJRN'
 _MIRROR_MAP_MAGIC = b'MMAP'
+_RECLAIM_MAGIC = b'RCLM'
+_TAIL_STATE_NAME = 'tail.json'
+_RECLAIM_JOURNAL_NAME = 'reclaim.journal'
+_RECLAIM_CANDIDATE_PREFIX = 'reclaim-'
 _NAME_RE = re.compile(r'[A-Za-z0-9_-]{1,32}\Z')
 _LOG_COMPACT_BYTES = 32 * 1024
 _MIRROR_MAP = struct.Struct('!4sII32s')
+_RECLAIM_HEAD = struct.Struct('!4sQQII')
+_RECLAIM_NAME = struct.Struct('!32s')
+
+_TAIL_QUOTA_MIN_BYTES = 4096
+_TAIL_QUOTA_MAX_BYTES = 1024 * 1024 * 1024
+_RECLAIM_COPY_CHUNK = 64 * 1024
 
 
 class DeviceError(IOError):
@@ -50,6 +60,14 @@ class BackupOverflow(DeviceError):
 
 class MirrorNotReady(DeviceError):
     """The mirror cannot confirm a sector still holds the committed value."""
+
+
+class TailQuotaExceeded(DeviceError):
+    """A barrier would grow a quota member's tail beyond its limit.
+
+    The refusal happens before any staged sector is consumed or any frame is
+    prepared, so staging, committed values and epochs are untouched.
+    """
 
 
 class _BackupHandle:
@@ -446,7 +464,8 @@ class DeviceGroup:
 
     def __init__(self, members, *, state_dir, sectors, sector_size,
                  queue_limit=32, on_checkpoint=None, mirror=None,
-                 on_mirror_checkpoint=None):
+                 on_mirror_checkpoint=None, tail_quota=None,
+                 on_reclaim_checkpoint=None):
         if not isinstance(members, dict) or not 1 <= len(members) <= _MAX_MEMBERS:
             raise ValueError('members must be a mapping of 1 to 8 names')
         names, paths = [], []
@@ -470,6 +489,20 @@ class DeviceGroup:
             raise ValueError('on_checkpoint must be callable')
         if on_mirror_checkpoint is not None and not callable(on_mirror_checkpoint):
             raise ValueError('on_mirror_checkpoint must be callable')
+        if on_reclaim_checkpoint is not None and not callable(on_reclaim_checkpoint):
+            raise ValueError('on_reclaim_checkpoint must be callable')
+        quota_member, quota_limit = None, None
+        if tail_quota is not None:
+            if not isinstance(tail_quota, (list, tuple)) or len(tail_quota) != 2:
+                raise ValueError('tail_quota must be a (member, limit_bytes) pair')
+            quota_member, quota_limit = tail_quota
+            if not isinstance(quota_member, str) or quota_member not in members:
+                raise ValueError('tail quota member must be one of the group members')
+            if type(quota_limit) is not int or not (
+                    _TAIL_QUOTA_MIN_BYTES <= quota_limit
+                    <= _TAIL_QUOTA_MAX_BYTES):
+                raise ValueError(
+                    'tail quota limit_bytes must be an integer from 4096 to 1 GiB')
         mirror_member, mirror_path = None, None
         if mirror is not None:
             if not isinstance(mirror, (list, tuple)) or len(mirror) != 2:
@@ -498,6 +531,26 @@ class DeviceGroup:
         self._mirror_member = mirror_member
         self._mirror_path = mirror_path
         self._on_mirror_checkpoint = on_mirror_checkpoint
+        self._on_reclaim_checkpoint = on_reclaim_checkpoint
+        # At most one member carries a tail quota.  ``meter`` is the quota
+        # accounting of the post-protected-prefix tail: every admitted
+        # non-empty barrier charges the contract's append-space estimate
+        # (88 bytes of frame overhead plus one 4+sector_size entry per distinct
+        # staged sector), which is a conservative upper bound on the bytes the
+        # GRP1 prepare frame and decision trailer actually append.  At open it
+        # is re-grounded in the image's real logical tail length.
+        self._quota = None
+        if quota_member is not None:
+            self._quota = {
+                'member': quota_member,
+                'limit': quota_limit,
+                'protected_len': None,
+                'protected_epoch': None,
+                'meter': 0,
+            }
+        # Final committed view of each member's fixed protected BLK1 prefix,
+        # captured at quota takeover and used to compute reclaim divergence.
+        self._prefix_view = {}
         self._closed = False
         self._closing = False
 
@@ -590,6 +643,9 @@ class DeviceGroup:
         payload = dict(base_payload)
         if self._mirror_member is not None:
             payload['mirror'] = [self._mirror_member, str(self._mirror_path)]
+        if self._quota is not None:
+            payload['tail_quota'] = [self._quota['member'],
+                                     self._quota['limit']]
         self._config_encoded = json.dumps(payload, sort_keys=True).encode('utf-8')
         if config_path.exists():
             try:
@@ -831,6 +887,9 @@ class DeviceGroup:
         for name in self._names:
             image = self._files[name]
             image.seek(0)
+            if self._quota is not None and name == self._quota['member']:
+                self._recover_quota_member(name, image, prepared)
+                continue
             stable, blk_epoch, prefix_end = _recover_blk1_prefix(
                 image, self._sectors, self._sector_size)
             self._stable[name] = stable
@@ -871,6 +930,12 @@ class DeviceGroup:
                     continue
             raise DeviceError(
                 f'member {name} durable state does not match group decision log')
+        if self._quota is not None:
+            q = self._quota
+            # Re-ground after reconciliation may have sealed a missing
+            # decision trailer or truncated an undecided prepare frame.
+            q['meter'] = max(0, os.fstat(self._files[q['member']].fileno()).st_size
+                             - q['protected_len'])
 
     def _discard_prepare(self, name, frame_start):
         image = self._files[name]
@@ -880,6 +945,416 @@ class DeviceGroup:
         os.fsync(image.fileno())
         image.seek(frame_start)
         self._offset[name] = frame_start
+
+    # ------------------------------------------------------------- tail quota
+
+    def _quota_candidate_path(self, name):
+        return self._paths[name].parent / f'{_RECLAIM_CANDIDATE_PREFIX}{name}.tail'
+
+    def _quota_candidate_tmp(self, name):
+        return self._paths[name].parent / f'{_RECLAIM_CANDIDATE_PREFIX}{name}.tail.tmp'
+
+    def _tail_meta_path(self):
+        return self._state_dir / _TAIL_STATE_NAME
+
+    def _reclaim_journal_path(self):
+        return self._state_dir / _RECLAIM_JOURNAL_NAME
+
+    def _persist_tail_meta(self, protected_len, protected_epoch):
+        body = json.dumps({
+            'version': 1,
+            'member': self._quota['member'],
+            'protected_len': protected_len,
+            'protected_epoch': protected_epoch,
+        }, sort_keys=True).encode('utf-8')
+        self._atomic_write_state(self._tail_meta_path(), body)
+
+    def _load_tail_meta(self):
+        path = self._tail_meta_path()
+        if not path.exists():
+            return None
+        try:
+            meta = json.loads(path.read_text('utf-8'))
+        except (OSError, ValueError) as exc:
+            raise DeviceError('tail quota state is unreadable') from exc
+        if (meta.get('version') != 1
+                or meta.get('member') != self._quota['member']
+                or type(meta.get('protected_len')) is not int
+                or type(meta.get('protected_epoch')) is not int
+                or meta['protected_len'] < 12
+                or meta['protected_epoch'] < 0):
+            raise DeviceError('tail quota state does not match group configuration')
+        return meta['protected_len'], meta['protected_epoch']
+
+    @staticmethod
+    def _quota_append_need(distinct_sectors, sector_size):
+        # Contract admission cost: GRP1 prepare fixed overhead (header plus
+        # checksum) and the decision trailer, charged as 88 bytes, plus one
+        # 4-byte address and sector payload per distinct staged sector.
+        return 88 + distinct_sectors * (ADDRESS.size + sector_size)
+
+    @staticmethod
+    def _reclaim_target(n, d, sector_size):
+        if n <= 0:
+            return 0
+        return 44 * n + (ADDRESS.size + sector_size) * max(n, d)
+
+    def _build_compact_frames(self, n, diff):
+        """Distribute the needed entries over ``n`` legal FLSH frames.
+
+        Exactly ``max(n, d)`` sector entries are emitted: every one of the
+        ``n`` epoch frames gets at least one entry and every sector that
+        diverges from the protected-prefix view is carried with its current
+        bytes.  Round-robin placement covers all frames when ``d >= n``; when
+        ``d < n`` the uncovered frames receive a harmless current-value
+        filler entry.  The encoded size is exactly the reclaim target.
+        """
+        frames = [[] for _ in range(n)]
+        for index, (sector, body) in enumerate(diff):
+            frames[index % n].append((sector, body))
+        filler_sector = 0
+        filler_body = self._stable[self._quota['member']].get(
+            filler_sector, bytes(self._sector_size))
+        for frame in frames:
+            if not frame:
+                frame.append((filler_sector, filler_body))
+        return frames
+
+    def _write_compact_tail(self, handle, frames, base_epoch, hasher=None):
+        """Write ``frames`` as chained legacy FLSH frames to ``handle``.
+
+        Returns the number of bytes written.  ``hasher``, when given, is
+        updated with every emitted byte so the caller can checksum the file
+        without reading it back.
+        """
+        total = 0
+        epoch = base_epoch
+        for entries in frames:
+            epoch += 1
+            ordered = sorted(entries, key=lambda item: item[0])
+            header = FRAME.pack(b'FLSH', epoch, len(ordered))
+            chain = sha256(header)
+            handle.write(header)
+            if hasher is not None:
+                hasher.update(header)
+            total += len(header)
+            for address, body in ordered:
+                entry = ADDRESS.pack(address) + body
+                handle.write(entry)
+                chain.update(entry)
+                if hasher is not None:
+                    hasher.update(entry)
+                total += len(entry)
+            digest = chain.digest()
+            handle.write(digest)
+            if hasher is not None:
+                hasher.update(digest)
+            total += len(digest)
+        return total
+
+    def _parse_protected_prefix(self, image, protected_len, protected_epoch):
+        """Validate and reconstruct the fixed BLK1 prefix byte range.
+
+        The range ``[0, protected_len)`` must be the geometry header followed
+        by a contiguous chain of complete checksummed FLSH frames whose final
+        epoch is ``protected_epoch``.  Complete corrupt frames keep raising
+        ``DeviceError``; nothing is truncated here because bytes after the
+        boundary belong to the quota tail.
+        """
+        sectors, sector_size = self._sectors, self._sector_size
+        config = GEOMETRY.pack(b'BLK1', sectors, sector_size)
+        image.seek(0)
+        if protected_len < len(config) or image.read(len(config)) != config:
+            raise DeviceError('invalid protected prefix or geometry mismatch')
+        stable, epoch, pos = {}, 0, len(config)
+        while pos < protected_len:
+            image.seek(pos)
+            header = image.read(FRAME.size)
+            if len(header) < FRAME.size:
+                raise DeviceError('truncated protected prefix frame header')
+            magic, frame_epoch, count = FRAME.unpack(header)
+            if magic != b'FLSH' or frame_epoch != epoch + 1 \
+                    or not 0 < count <= sectors:
+                raise DeviceError('invalid protected prefix barrier header')
+            blocks = {}
+            chain = sha256(header)
+            frame_end = pos + FRAME.size
+            for _ in range(count):
+                entry = image.read(ADDRESS.size + sector_size)
+                if len(entry) != ADDRESS.size + sector_size:
+                    raise DeviceError('truncated protected prefix frame entry')
+                address = ADDRESS.unpack_from(entry)[0]
+                if address >= sectors or address in blocks:
+                    raise DeviceError('invalid address in protected prefix frame')
+                blocks[address] = entry[ADDRESS.size:]
+                chain.update(entry)
+                frame_end += len(entry)
+            digest = image.read(32)
+            if len(digest) != 32:
+                raise DeviceError('truncated protected prefix checksum')
+            frame_end += 32
+            if chain.digest() != digest:
+                raise DeviceError('corrupt protected prefix barrier checksum')
+            if frame_end > protected_len:
+                raise DeviceError('protected prefix boundary does not match frames')
+            stable.update(blocks)
+            epoch = frame_epoch
+            pos = frame_end
+        if pos != protected_len or epoch != protected_epoch:
+            raise DeviceError('protected prefix boundary does not match state')
+        return stable
+
+    def _recover_quota_tail(self, name, image, protected_len, base_epoch,
+                            prefix_stable):
+        """Parse the post-protected region of a quota member image.
+
+        The region may contain compact legacy FLSH frames written by reclaim or
+        close finalization and/or the original GRP1 prepare/trailer frames of
+        group barriers.  Returns ``(current_epoch, prepared)`` with the same
+        ``prepared`` descriptor shape as ``_recover_group_tail``.
+        """
+        sector_size = self._sector_size
+        stable = dict(prefix_stable)
+        self._stable[name] = stable
+        epoch = base_epoch
+        prepared = None
+        frame_start = protected_len
+        while True:
+            frame_start = image.tell()
+            header = image.read(FRAME.size)
+            if not header:
+                return epoch, prepared
+            if len(header) < FRAME.size:
+                break
+            magic, frame_epoch, count = FRAME.unpack(header)
+            if magic == b'FLSH':
+                if frame_epoch != epoch + 1 or not 0 < count <= self._sectors:
+                    raise DeviceError('invalid quota tail barrier header')
+                blocks = {}
+                chain = sha256(header)
+                for _ in range(count):
+                    entry = image.read(ADDRESS.size + sector_size)
+                    if len(entry) != ADDRESS.size + sector_size:
+                        break
+                    address = ADDRESS.unpack_from(entry)[0]
+                    if address >= self._sectors or address in blocks:
+                        raise DeviceError('invalid address in quota tail frame')
+                    blocks[address] = entry[ADDRESS.size:]
+                    chain.update(entry)
+                if len(blocks) != count:
+                    break
+                digest = image.read(32)
+                if len(digest) < 32 or chain.digest() != digest:
+                    if len(digest) < 32:
+                        break
+                    raise DeviceError('corrupt quota tail barrier checksum')
+                stable.update(blocks)
+                epoch = frame_epoch
+                prepared = None
+                continue
+            if magic != _GROUP_MAGIC or frame_epoch <= base_epoch \
+                    or not 0 < count <= self._sectors:
+                raise DeviceError('invalid group barrier header')
+            is_snapshot = frame_epoch > epoch + 1
+            blocks = {}
+            chain = sha256(header)
+            for _ in range(count):
+                entry = image.read(ADDRESS.size + sector_size)
+                if len(entry) != ADDRESS.size + sector_size:
+                    break
+                address = ADDRESS.unpack_from(entry)[0]
+                if address >= self._sectors or address in blocks:
+                    raise DeviceError('invalid address in group frame')
+                blocks[address] = entry[ADDRESS.size:]
+                chain.update(entry)
+            if len(blocks) != count:
+                break
+            digest = image.read(32)
+            if len(digest) < 32:
+                break
+            frame_digest = chain.digest()
+            if frame_digest != digest:
+                raise DeviceError('corrupt group barrier checksum')
+            trailer = image.read(TRAILER.size)
+            if len(trailer) == 0:
+                return epoch, (frame_epoch, blocks, frame_digest, frame_start)
+            if len(trailer) < TRAILER.size:
+                break
+            t_magic, t_epoch, t_digest = TRAILER.unpack(trailer)
+            if t_magic != _GROUP_MAGIC or t_epoch != frame_epoch \
+                    or t_digest != frame_digest:
+                raise DeviceError('invalid group barrier trailer')
+            if is_snapshot:
+                stable.clear()
+                stable.update(blocks)
+            else:
+                stable.update(blocks)
+            epoch = frame_epoch
+            prepared = None
+        # An incomplete terminal frame is an interrupted attempt: drop it.
+        image.seek(frame_start)
+        image.truncate()
+        image.flush()
+        os.fsync(image.fileno())
+        image.seek(frame_start)
+        return epoch, prepared
+
+    def _read_reclaim_journal(self):
+        path = self._reclaim_journal_path()
+        try:
+            data = path.read_bytes()
+        except OSError as exc:
+            raise DeviceError('reclaim journal is unreadable') from exc
+        if len(data) < _RECLAIM_HEAD.size + _RECLAIM_NAME.size + 32 + 32:
+            raise DeviceError('reclaim journal is corrupt')
+        body, outer = data[:-32], data[-32:]
+        if sha256(body).digest() != outer:
+            raise DeviceError('reclaim journal is corrupt')
+        magic, new_size, tail_len, n, d = _RECLAIM_HEAD.unpack_from(data, 0)
+        name = _RECLAIM_NAME.unpack_from(data, _RECLAIM_HEAD.size)[0]
+        name = name.split(b'\x00', 1)[0].decode('ascii')
+        tail_digest = data[_RECLAIM_HEAD.size + _RECLAIM_NAME.size:
+                           _RECLAIM_HEAD.size + _RECLAIM_NAME.size + 32]
+        if magic != _RECLAIM_MAGIC or name != self._quota['member'] \
+                or tail_len < 0 or n < 0 or d < 0 \
+                or new_size != self._quota['protected_len'] + tail_len:
+            raise DeviceError('reclaim journal does not match quota state')
+        return {'new_size': new_size, 'tail_len': tail_len, 'n': n, 'd': d,
+                'digest': tail_digest}
+
+    def _write_reclaim_journal(self, protected_len, target_len, n, d,
+                               tail_digest):
+        name = self._quota['member'].encode('ascii')
+        body = (_RECLAIM_HEAD.pack(_RECLAIM_MAGIC, protected_len + target_len,
+                                   target_len, n, d)
+                + _RECLAIM_NAME.pack(name.ljust(32, b'\x00'))
+                + tail_digest)
+        record = body + sha256(body).digest()
+        self._atomic_write_state(self._reclaim_journal_path(), record)
+
+    def _delete_reclaim_artifacts(self, name, *, journal=True, candidate=True):
+        if journal:
+            try:
+                os.unlink(str(self._reclaim_journal_path()))
+            except FileNotFoundError:
+                pass
+            try:
+                os.unlink(str(self._state_dir / (_RECLAIM_JOURNAL_NAME + '.tmp')))
+            except FileNotFoundError:
+                pass
+            _fsync_dir(self._state_dir)
+        if candidate:
+            for path in (self._quota_candidate_path(name),
+                         self._quota_candidate_tmp(name)):
+                try:
+                    os.unlink(str(path))
+                except FileNotFoundError:
+                    pass
+            _fsync_dir(self._paths[name].parent)
+
+    def _install_reclaim_candidate(self, name, journal):
+        """Shorten the main image to the decided candidate tail.
+
+        The protected prefix ``[0, protected_len)`` is never rewritten; the
+        candidate tail is copied over the region from the protected boundary
+        and the file is truncated to the decided logical length.  The operation
+        is idempotent: redoing it after a crash converges on the same image.
+        """
+        q = self._quota
+        protected_len = q['protected_len']
+        target_len = journal['tail_len']
+        new_size = journal['new_size']
+        candidate = self._quota_candidate_path(name)
+        try:
+            digest = sha256()
+            with candidate.open('rb') as handle:
+                actual_len = 0
+                while True:
+                    chunk = handle.read(_RECLAIM_COPY_CHUNK)
+                    if not chunk:
+                        break
+                    digest.update(chunk)
+                    actual_len += len(chunk)
+            if actual_len != target_len or digest.digest() != journal['digest']:
+                raise DeviceError('reclaim candidate is missing or corrupt')
+        except OSError as exc:
+            raise DeviceError(str(exc)) from exc
+        image = self._files[name]
+        try:
+            image.flush()
+            with candidate.open('rb') as handle:
+                image.seek(protected_len)
+                while True:
+                    chunk = handle.read(_RECLAIM_COPY_CHUNK)
+                    if not chunk:
+                        break
+                    image.write(chunk)
+            image.flush()
+            os.fsync(image.fileno())
+            image.truncate(new_size)
+            image.flush()
+            os.fsync(image.fileno())
+            _fsync_dir(self._paths[name].parent)
+        except OSError as exc:
+            raise DeviceError(str(exc)) from exc
+        self._offset[name] = new_size
+        q['meter'] = target_len
+
+    def _resolve_reclaim_decision(self, name):
+        """Finish a durable reclaim decision left by an exited/failed process.
+
+        Runs at group open and at clean close.  A journal without a decision is
+        impossible (the journal IS the decision); an uncommitted candidate from
+        a before-decision interruption is discarded together with its temps.
+        """
+        for stray in (_RECLAIM_JOURNAL_NAME + '.tmp',):
+            try:
+                os.unlink(str(self._state_dir / stray))
+            except FileNotFoundError:
+                pass
+        journal_path = self._reclaim_journal_path()
+        if not journal_path.exists():
+            # No decided reclaim: drop any candidate material from an
+            # interrupted before_commit attempt and its temporary file.
+            self._delete_reclaim_artifacts(name, journal=False, candidate=True)
+            return
+        journal = self._read_reclaim_journal()
+        self._install_reclaim_candidate(name, journal)
+        self._delete_reclaim_artifacts(name)
+
+    def _recover_quota_member(self, name, image, prepared):
+        q = self._quota
+        meta = self._load_tail_meta()
+        if meta is None:
+            # First quota takeover of an existing BLK1 image (or a fresh
+            # image whose recovery header was just written): the whole valid
+            # BLK1/FLSH prefix is the fixed protected prefix.
+            image.seek(0)
+            prefix_stable, protected_epoch, protected_len = _recover_blk1_prefix(
+                image, self._sectors, self._sector_size)
+            q['protected_len'] = protected_len
+            q['protected_epoch'] = protected_epoch
+            self._persist_tail_meta(protected_len, protected_epoch)
+        else:
+            protected_len, protected_epoch = meta
+            q['protected_len'] = protected_len
+            q['protected_epoch'] = protected_epoch
+            # A decided reclaim from a crashed process must complete before
+            # the tail is parsed.
+            self._resolve_reclaim_decision(name)
+            prefix_stable = self._parse_protected_prefix(
+                image, protected_len, protected_epoch)
+        self._prefix_view[name] = prefix_stable
+        self._prefix_len[name] = q['protected_len']
+        self._prefix_epoch[name] = q['protected_epoch']
+        current_epoch, prepared[name] = self._recover_quota_tail(
+            name, image, q['protected_len'], q['protected_epoch'],
+            prefix_stable)
+        self._epoch[name] = current_epoch
+        self._offset[name] = image.tell()
+        # Re-ground the quota meter in the real logical tail after recovery.
+        q['meter'] = max(0, os.fstat(image.fileno()).st_size
+                         - q['protected_len'])
 
     def _recover_group_tail(self, name, image, offset, blk_epoch):
         """Parse GRP1 prepare frame + decision trailer past the BLK1 prefix.
@@ -1187,6 +1662,25 @@ class DeviceGroup:
         ordered = tuple(sorted(names))
         return self._accept(ordered, self._do_flush, ordered, require_mirror)
 
+    def reclaim_member(self, member):
+        """Explicitly reclaim the append history of a tail-quota member.
+
+        Runs through the group queue in this member's request order.  The
+        committed bytes and epochs are unchanged; only the protected prefix
+        after which history is appended is rewritten into a shorter chain of
+        legal BLK1/FLSH frames.  Returns a future resolving to
+        ``{'before': tail_bytes, 'after': tail_bytes}``.  A reclaim that frees
+        nothing resolves with the same actual occupancy twice and does not
+        fire the reclaim checkpoint.
+        """
+        self._check_member(member)
+        if self._quota is None or member != self._quota['member']:
+            raise ValueError('member has no tail quota configured')
+        with self._lock:
+            if self._closing or self._closed:
+                raise DeviceError('group is closing')
+        return self._accept((member,), self._do_reclaim, member)
+
     def rebuild_mirror(self, member, *, limit=32):
         """Rebuild one batch of the local mirror from the committed view.
 
@@ -1360,6 +1854,7 @@ class DeviceGroup:
 
     def _do_flush(self, names, require_mirror):
         mirror = self._mirror_member
+        quota_charge = None
         with self._lock:
             if set(names) & self._failed:
                 raise DeviceError('member requires reopen after failed barrier')
@@ -1367,6 +1862,20 @@ class DeviceGroup:
                 # Refused before any staging is consumed: no epoch moves and
                 # no member is left needing recovery.
                 raise MirrorNotReady('mirror is not fully synchronized')
+            if self._quota is not None and self._quota['member'] in names:
+                q = self._quota
+                staged = self._pending[q['member']]
+                if staged:
+                    # Tail admission runs after the mirror readiness verdict and
+                    # before any staging is consumed or frame prepared.  Equality
+                    # with the limit is admitted.
+                    need = self._quota_append_need(
+                        len(staged), self._sector_size)
+                    if q['meter'] + need > q['limit']:
+                        raise TailQuotaExceeded(
+                            f"member {q['member']} tail quota "
+                            f"{q['limit']} bytes exceeded")
+                    quota_charge = (q['member'], need)
             snapshots = {}
             for name in names:
                 if self._pending[name]:
@@ -1418,6 +1927,10 @@ class DeviceGroup:
             self._apply_view_to_backups(changed, snapshots)
             for name in changed:
                 self._stable[name].update(snapshots[name])
+            if quota_charge is not None:
+                qname, need = quota_charge
+                if qname in changed:
+                    self._quota['meter'] += need
             if dirtied:
                 self._mirror_dirty.difference_update(dirtied)
             result = {name: self._epoch[name] for name in names}
@@ -1432,6 +1945,105 @@ class DeviceGroup:
                 self._mark_failed(names)
                 raise
         return result
+
+    def _do_reclaim(self, member):
+        q = self._quota
+        with self._lock:
+            if member in self._failed:
+                raise DeviceError('member requires reopen after failed barrier')
+            protected_len = q['protected_len']
+            protected_epoch = q['protected_epoch']
+            current_epoch = self._epoch[member]
+            current_view = dict(self._stable[member])
+            prefix_view = self._prefix_view[member]
+            sector_size = self._sector_size
+            image = self._files[member]
+            old_size = os.fstat(image.fileno()).st_size
+            meter_before = q['meter']
+        before_actual = old_size - protected_len
+        n = current_epoch - protected_epoch
+        zero = bytes(sector_size)
+        diff = []
+        for sector in range(self._sectors):
+            current_value = current_view.get(sector, zero)
+            prefix_value = prefix_view.get(sector, zero)
+            if current_value != prefix_value:
+                diff.append((sector, current_value))
+        d = len(diff)
+        target = self._reclaim_target(n, d, sector_size)
+
+        if n <= 0 or before_actual == target:
+            # Nothing releasable: report the real occupancy twice and never
+            # invoke the checkpoint or touch the image.
+            return {'before': before_actual, 'after': before_actual}
+
+        frames = self._build_compact_frames(n, diff)
+        candidate = self._quota_candidate_path(member)
+        tmp_candidate = self._quota_candidate_tmp(member)
+        # Discard candidate material left by an earlier interrupted attempt.
+        self._delete_reclaim_artifacts(member, journal=False, candidate=True)
+
+        # Stage the complete shortened candidate in the image directory,
+        # streaming the frames so working memory does not grow with the prefix
+        # or the previous tail.  Its logical size is exactly ``target``.
+        tail_hasher = sha256()
+        try:
+            with tmp_candidate.open('w+b') as handle:
+                written = self._write_compact_tail(
+                    handle, frames, protected_epoch, tail_hasher)
+                handle.flush()
+                os.fsync(handle.fileno())
+            if written != target:
+                raise DeviceError('reclaim candidate size does not match target')
+            os.replace(tmp_candidate, candidate)
+            _fsync_dir(self._paths[member].parent)
+        except OSError as exc:
+            self._delete_reclaim_artifacts(member, journal=True, candidate=True)
+            raise DeviceError(str(exc)) from exc
+
+        # ``before_commit``: the full candidate is ready but no decision has
+        # been recorded.  Parking, raising or exiting here leaves the original
+        # tail, commits and epochs intact.
+        if self._on_reclaim_checkpoint is not None:
+            try:
+                self._on_reclaim_checkpoint('before_commit', member)
+            except Exception as exc:
+                self._delete_reclaim_artifacts(member, journal=True, candidate=True)
+                if isinstance(exc, OSError):
+                    raise DeviceError(str(exc)) from exc
+                raise DeviceError(f'reclaim checkpoint failed: {exc}') from exc
+
+        # The checksummed journal is the durable reclaim decision.
+        try:
+            self._write_reclaim_journal(
+                protected_len, target, n, d, tail_hasher.digest())
+        except OSError as exc:
+            self._delete_reclaim_artifacts(member, journal=True, candidate=True)
+            raise DeviceError(str(exc)) from exc
+
+        # ``after_commit``: the decision is durable; the shortening has not yet
+        # been installed.  Any failure from here on poisons the member until a
+        # reopen replays the decided shortening.
+        if self._on_reclaim_checkpoint is not None:
+            try:
+                self._on_reclaim_checkpoint('after_commit', member)
+            except Exception as exc:
+                self._mark_failed((member,))
+                if isinstance(exc, OSError):
+                    raise DeviceError(str(exc)) from exc
+                raise DeviceError(f'reclaim checkpoint failed: {exc}') from exc
+
+        journal = {'tail_len': target,
+                   'new_size': protected_len + target,
+                   'digest': tail_hasher.digest()}
+        try:
+            self._install_reclaim_candidate(member, journal)
+        except BaseException:
+            self._mark_failed((member,))
+            raise
+        self._delete_reclaim_artifacts(member)
+        q['meter'] = target
+        return {'before': meter_before, 'after': target}
 
     # ------------------------------------------------------------- durability
 
@@ -1518,6 +2130,9 @@ class DeviceGroup:
     def _finalize_member(self, name):
         # On close, rewrite the whole image as a pure BLK1/FLSH image so the
         # standalone ``Device`` entry can keep using it.
+        if self._quota is not None and name == self._quota['member']:
+            self._finalize_quota_member(name)
+            return
         current_epoch = self._epoch[name]
 
         def build_tail():
@@ -1531,6 +2146,54 @@ class DeviceGroup:
         self._prefix_len[name] = new_size
         self._prefix_epoch[name] = current_epoch
 
+    def _finalize_quota_member(self, name):
+        """Close-time compact BLK1 tail for the fixed-prefix quota member.
+
+        The protected prefix stays byte-for-byte at ``[0, protected_len)``;
+        the history after it is replaced by the same compact chained FLSH
+        encoding reclaim uses, so the image stays within the quota and the
+        standalone ``Device`` reads the latest view and epoch.  The rewrite is
+        streamed through the member's open descriptor and never buffers the
+        protected prefix.
+        """
+        q = self._quota
+        protected_len = q['protected_len']
+        protected_epoch = q['protected_epoch']
+        current_epoch = self._epoch[name]
+        n = current_epoch - protected_epoch
+        if n <= 0:
+            target = 0
+            frames = []
+        else:
+            zero = bytes(self._sector_size)
+            prefix_view = self._prefix_view[name]
+            current_view = self._stable[name]
+            diff = []
+            for sector in range(self._sectors):
+                if current_view.get(sector, zero) != prefix_view.get(sector, zero):
+                    diff.append((sector, current_view.get(sector, zero)))
+            target = self._reclaim_target(n, len(diff), self._sector_size)
+            frames = self._build_compact_frames(n, diff)
+        image = self._files[name]
+        image.flush()
+        image.seek(protected_len)
+        if frames:
+            written = self._write_compact_tail(image, frames, protected_epoch)
+            if written != target:
+                raise DeviceError('quota close tail size mismatch')
+        image.flush()
+        os.fsync(image.fileno())
+        new_size = protected_len + target
+        image.truncate(new_size)
+        image.flush()
+        os.fsync(image.fileno())
+        _fsync_dir(self._paths[name].parent)
+        self._offset[name] = new_size
+        # The protected boundary is fixed for the life of the quota config.
+        self._prefix_len[name] = protected_len
+        self._prefix_epoch[name] = protected_epoch
+        q['meter'] = target
+
     def _prepare(self, changed, snapshots):
         digests = {}
         for name in changed:
@@ -1539,7 +2202,12 @@ class DeviceGroup:
             header = FRAME.pack(_GROUP_MAGIC, epoch, len(blocks))
             chain = sha256(header)
             frame_len = FRAME.size + len(blocks) * (ADDRESS.size + self._sector_size) + 32
-            self._maybe_compact_member(name, frame_len)
+            if self._quota is None or name != self._quota['member']:
+                # Quota members keep every appended GRP1 frame until an explicit
+                # reclaim rewrites the protected-prefix tail; automatic
+                # snapshot compaction would defeat the quota accounting and
+                # the reclaim scenario's retained frames.
+                self._maybe_compact_member(name, frame_len)
             image = self._files[name]
             image.seek(self._offset[name])
             image.write(header)
@@ -1662,6 +2330,12 @@ class DeviceGroup:
             for handle in list(self._backups):
                 handle._terminate(_BackupHandle.FAILED)
         try:
+            if self._quota is not None:
+                qname = self._quota['member']
+                if qname in self._files:
+                    # Complete a decided reclaim left by a failed after_commit
+                    # callback before the close-time rewrite runs.
+                    self._resolve_reclaim_decision(qname)
             for name in self._names:
                 if name in self._files:
                     self._finalize_member(name)
