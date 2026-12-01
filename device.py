@@ -25,6 +25,8 @@ TRAILER = struct.Struct('!4sI32s')
 _MAX_MEMBERS = 8
 _MAX_STAGED = 32
 _MAX_READ_BATCH = 32
+_MAX_BACKUPS = 2
+_MAX_RESERVE = 32
 _LOG_MAGIC = b'GLOG'
 _GROUP_MAGIC = b'GRP1'
 _NAME_RE = re.compile(r'[A-Za-z0-9_-]{1,32}\Z')
@@ -37,6 +39,152 @@ class DeviceError(IOError):
 
 class DeviceBusy(RuntimeError):
     pass
+
+
+class BackupOverflow(DeviceError):
+    """A barrier changed more retained sectors than a backup reserved."""
+
+
+class _BackupHandle:
+    """One receiver's point-in-time view of a subset of group members.
+
+    The snapshot itself is the group's resident committed state captured at
+    construction, so no image-sized copy is made.  Only the payloads that are
+    genuinely unique to this backup are retained: sectors whose snapshot value
+    is non-zero and whose current committed value has since diverged.  Sectors
+    whose snapshot is zero need no storage at all -- the all-zero sector is
+    synthesized at delivery time -- only a marker set so a changed zero sector
+    is still delivered as the snapshot's zero instead of the new bytes.
+    """
+
+    ACTIVE = 'active'
+    OVERFLOW = 'overflow'
+    FAILED = 'failed'
+    CLOSED = 'closed'
+    COMPLETE = 'complete'
+
+    __slots__ = ('_group', '_members', '_sectors', '_sector_size', '_reserve',
+                 'epochs', 'sectors', 'sector_size', '_retained',
+                 '_zero_changed', '_cursor', '_state')
+
+    def __init__(self, group, members, sectors, sector_size, reserve,
+                 snapshot_epochs):
+        self._group = group
+        self._members = members
+        self._sectors = sectors
+        self._sector_size = sector_size
+        self._reserve = reserve
+        # An independent copy of the captured epoch mapping.
+        self.epochs = dict(snapshot_epochs)
+        self.sectors = sectors
+        self.sector_size = sector_size
+        # (member, sector) -> unique snapshot payload, only for non-zero
+        # snapshot values whose current committed value has diverged.
+        self._retained = {}
+        # Snapshot-zero sectors whose current committed value has diverged.
+        self._zero_changed = set()
+        # Flat cursor over members (sorted) x sectors (ascending).
+        self._cursor = 0
+        self._state = self.ACTIVE
+
+    # ------------------------------------------------------------- lifecycle
+
+    def _terminate(self, state):
+        if self._state == self.ACTIVE:
+            self._state = state
+            self._retained.clear()
+            self._zero_changed.clear()
+            self._group._release_backup(self)
+
+    # ------------------------------------------------------------ accounting
+
+    def _note_view(self, member, sector, new_value):
+        """Apply one sector change of a just-committed barrier.
+
+        The overflow check runs only after every changed address has been
+        noted, so the retained set always reflects the barrier's net effect on
+        the post-barrier committed view: an address restored to its snapshot
+        value in this barrier frees its slot before another changed address in
+        the same barrier is counted.
+        """
+        if self._state != self.ACTIVE:
+            return
+        flat = self._members.index(member) * self._sectors + sector
+        if flat < self._cursor:
+            # Already delivered: never counts against the reserve again.
+            return
+        key = (member, sector)
+        payload = self._retained.get(key)
+        if payload is None and key not in self._zero_changed:
+            # No divergence recorded yet, so the resident committed value is
+            # still the snapshot value.
+            payload = self._group._stable[member].get(sector)
+        if payload is None or not any(payload):
+            # Snapshot value is zero: retain no payload, just mark divergence
+            # so the zero sector is synthesized correctly at delivery.
+            if any(new_value):
+                self._zero_changed.add(key)
+            else:
+                self._zero_changed.discard(key)
+            return
+        if new_value == payload:
+            # Back to the snapshot value: the retained copy is no longer
+            # unique and the slot is returned.
+            self._retained.pop(key, None)
+            return
+        # A non-zero snapshot value has diverged (or stays divergent): the
+        # unique old payload occupies one reserve slot.
+        self._retained[key] = payload
+
+    def _overflowed(self):
+        return len(self._retained) > self._reserve
+
+    # -------------------------------------------------------------- delivery
+
+    def read_next(self, limit=32):
+        if type(limit) is not int or not 1 <= limit <= 32:
+            raise ValueError('limit must be an integer from 1 to 32')
+        with self._group._cond:
+            if self._state == self.OVERFLOW:
+                raise BackupOverflow('backup reserve was exhausted by a barrier')
+            if self._state in (self.FAILED, self.CLOSED):
+                raise DeviceError('backup is no longer available')
+            if self._state == self.COMPLETE:
+                return ()
+            zero = bytes(self._sector_size)
+            batch = []
+            group = self._group
+            total = len(self._members) * self._sectors
+            while len(batch) < limit and self._cursor < total:
+                flat = self._cursor
+                self._cursor += 1
+                member = self._members[flat // self._sectors]
+                sector = flat % self._sectors
+                key = (member, sector)
+                payload = self._retained.pop(key, None)
+                if payload is not None:
+                    # Delivering this unique old payload releases its slot.
+                    self._zero_changed.discard(key)
+                elif key in self._zero_changed:
+                    self._zero_changed.discard(key)
+                    payload = zero
+                else:
+                    payload = group._stable[member].get(sector, zero)
+                batch.append((member, sector, payload))
+            if self._cursor >= total:
+                self._state = self.COMPLETE
+                self._retained.clear()
+                self._zero_changed.clear()
+                group._release_backup(self)
+            return tuple(batch)
+
+    def close(self):
+        with self._group._cond:
+            if self._state == self.ACTIVE:
+                self._state = self.CLOSED
+                self._retained.clear()
+                self._zero_changed.clear()
+                self._group._release_backup(self)
 
 
 class Device:
@@ -338,6 +486,8 @@ class DeviceGroup:
         self._log_seq = 0
         self._log_prev = b'\x00' * 32
         self._log_file = None
+        # Unfinished point-in-time backups (at most _MAX_BACKUPS at a time).
+        self._backups = []
 
         self._state_dir.mkdir(parents=True, exist_ok=True)
         if not self._state_dir.is_dir():
@@ -763,6 +913,71 @@ class DeviceGroup:
         ordered = tuple(sorted(names))
         return self._accept(ordered, self._do_flush, ordered)
 
+    def begin_backup(self, names, *, reserve_sectors=32):
+        """Capture a consistent committed snapshot for later batch delivery.
+
+        The request runs through the ordinary group queue, so the snapshot
+        observes the same per-member ordering as every other request, but it
+        leaves the queue as soon as the handle exists: pulling sectors and a
+        slow receiver never occupy a request slot.  At most two backups may be
+        unfinished at once; when the request reaches the front of the queue
+        with no slot left its future fails with ``DeviceBusy``.
+        """
+        if not isinstance(names, (list, tuple)) or not 1 <= len(names) <= _MAX_MEMBERS:
+            raise ValueError('expected 1 to 8 member names')
+        if len(set(names)) != len(names):
+            raise ValueError('duplicate member in backup')
+        for name in names:
+            self._check_member(name)
+        if type(reserve_sectors) is not int or not 0 <= reserve_sectors <= _MAX_RESERVE:
+            raise ValueError('reserve_sectors must be an integer from 0 to 32')
+        ordered = tuple(sorted(names))
+        return self._accept(ordered, self._do_begin_backup,
+                            ordered, reserve_sectors)
+
+    def _do_begin_backup(self, names, reserve_sectors):
+        with self._lock:
+            if set(names) & self._failed:
+                raise DeviceError('member requires reopen after failed barrier')
+            if len(self._backups) >= _MAX_BACKUPS:
+                raise DeviceBusy('two backups are already in progress')
+            snapshot_epochs = {name: self._epoch[name] for name in names}
+            handle = _BackupHandle(self, names, self._sectors,
+                                   self._sector_size, reserve_sectors,
+                                   snapshot_epochs)
+            self._backups.append(handle)
+            return handle
+
+    def _release_backup(self, handle):
+        # Called with the group lock held.
+        try:
+            self._backups.remove(handle)
+        except ValueError:
+            pass
+        self._cond.notify_all()
+
+    def _apply_view_to_backups(self, changed, snapshots):
+        """Charge a committed barrier against every unfinished backup.
+
+        Runs under the group lock before the resident committed state is
+        updated, so a payload not yet retained is still observable as the
+        snapshot value.  Backups whose reserve cannot hold the net change are
+        terminated with ``BackupOverflow`` without affecting the barrier or
+        the other backups.
+        """
+        if not self._backups:
+            return
+        for handle in list(self._backups):
+            members = handle._members
+            for name in changed:
+                if name not in members:
+                    continue
+                for sector, new_value in snapshots[name].items():
+                    handle._note_view(name, sector, new_value)
+        for handle in list(self._backups):
+            if handle._overflowed():
+                handle._terminate(_BackupHandle.OVERFLOW)
+
     def _do_flush(self, names):
         with self._lock:
             if set(names) & self._failed:
@@ -791,6 +1006,9 @@ class DeviceGroup:
             self._mark_failed(names)
             raise
         with self._lock:
+            # Account against backup reserves against the post-barrier view
+            # before the new bytes become the resident committed state.
+            self._apply_view_to_backups(changed, snapshots)
             for name in changed:
                 self._stable[name].update(snapshots[name])
             return {name: self._epoch[name] for name in names}
@@ -980,7 +1198,11 @@ class DeviceGroup:
 
     def _mark_failed(self, names):
         with self._lock:
-            self._failed.update(names)
+            failed = set(names)
+            self._failed.update(failed)
+            for handle in list(self._backups):
+                if set(handle._members) & failed:
+                    handle._terminate(_BackupHandle.FAILED)
             self._cond.notify_all()
 
     # ----------------------------------------------------------------- close
@@ -1005,6 +1227,11 @@ class DeviceGroup:
                 return
             self._closing = True
         self._executor.shutdown(wait=True)
+        # Unfinished backups die with the group; fully delivered handles keep
+        # their completed state.  Closing does not wait for any receiver.
+        with self._lock:
+            for handle in list(self._backups):
+                handle._terminate(_BackupHandle.FAILED)
         try:
             for name in self._names:
                 if name in self._files:

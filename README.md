@@ -60,6 +60,43 @@ with DeviceGroup(members, state_dir=f'{tmp}/state',
     barrier.result()          # durable for the whole group
 ```
 
+### Pausable point-in-time backups
+
+`begin_backup(names, *, reserve_sectors=32)` captures the committed bytes and per-member epochs of the chosen members at one position in the group request queue, ignoring writes that are only staged. The call returns a future whose result is a backup handle with public `epochs`, `sectors` and `sector_size` attributes. The capture does not advance any epoch and leaves the request queue immediately, so a slow receiver never blocks foreground requests or occupies a queue slot.
+
+The receiver pulls sectors in batches with the synchronous `read_next(limit=32)` (1–32 tuples of `(member, sector, bytes)`), members sorted by name and sectors ascending, with unwritten sectors delivered as all-zero bytes. It may pause between any two batches; an empty tuple means every sector was delivered and the backup succeeded. At most two backups may be unfinished at once — a third whose turn reaches the front of the queue fails its future with `DeviceBusy`.
+
+Each backup keeps its own reserve of `reserve_sectors` (0–32) slots. A slot is charged only for an undelivered sector whose snapshot value is non-zero and whose current committed value has since diverged; overwriting the same address repeatedly still costs one slot, restoring the snapshot value returns it, and snapshot-zero sectors cost nothing. If a barrier would push a backup past its reserve, that backup alone is terminated: the barrier still commits, and the next `read_next` raises `BackupOverflow` (a `DeviceError`). Because a partial backup can never be completed, every sector received so far must be discarded and the snapshot retaken.
+
+```python
+from device import BackupOverflow, DeviceError
+
+handle = group.begin_backup(['east', 'west'], reserve_sectors=32).result()
+print(handle.epochs)          # e.g. {'east': 2, 'west': 1}
+
+received = []
+try:
+    while True:
+        batch = handle.read_next(32)
+        if not batch:
+            break             # empty tuple: every sector delivered
+        received.extend(batch)
+except BackupOverflow:
+    # The barrier committed anyway, but this point-in-time view is lost.
+    # The partial bytes are mixed with nothing, yet incomplete: drop them
+    # and take a fresh snapshot instead of publishing the backup.
+    received = None
+except DeviceError:
+    # A member failed or the group closed: same rule, discard and retry
+    # after reopening the group.
+    received = None
+else:
+    assert len(received) == handle.sectors * len(handle.epochs)
+    print('backup complete at', handle.epochs)
+```
+
+`close()` ends an unfinished backup early and returns its slot immediately (it is idempotent); reading from a closed handle then raises `DeviceError`. Closing the group terminates every unfinished backup without waiting for a receiver, while handles already fully delivered stay completed. Handles are valid only while the group stays open — after a process exit the caller reopens the group and takes a new snapshot.
+
 ### Errors and reopening
 
 If persistence or a checkpoint callback raises `OSError`, the barrier future raises `DeviceError` and the selected members enter a recovery-pending state. Every later request touching those members fails with `DeviceError` until the group is reopened; requests on the remaining members keep working, and members not involved in the failed barrier are not quarantined.
