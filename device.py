@@ -27,19 +27,31 @@ _MAX_STAGED = 32
 _MAX_READ_BATCH = 32
 _MAX_BACKUPS = 2
 _MAX_RESERVE = 32
+_MAX_RESTORE_RECORDS = 16384
+_MAX_RESTORE_PAYLOAD = 16 * 1024 * 1024
+_MAX_PUSH_BATCH = 32
 _LOG_MAGIC = b'GLOG'
 _GROUP_MAGIC = b'GRP1'
 _JOURNAL_MAGIC = b'MJRN'
 _MIRROR_MAP_MAGIC = b'MMAP'
 _RECLAIM_MAGIC = b'RCLM'
+_RESTORE_MAGIC = b'RST1'
 _TAIL_STATE_NAME = 'tail.json'
 _RECLAIM_JOURNAL_NAME = 'reclaim.journal'
 _RECLAIM_CANDIDATE_PREFIX = 'reclaim-'
+_RESTORE_JOURNAL_NAME = 'restore.journal'
+_RESTORE_SPOOL_PREFIX = 'restore-'
+_RESTORE_SPOOL_SUFFIX = '.spool'
 _NAME_RE = re.compile(r'[A-Za-z0-9_-]{1,32}\Z')
 _LOG_COMPACT_BYTES = 32 * 1024
 _MIRROR_MAP = struct.Struct('!4sII32s')
 _RECLAIM_HEAD = struct.Struct('!4sQQII')
 _RECLAIM_NAME = struct.Struct('!32s')
+# Restore spool entry header: one-byte member-name length, ASCII name, then a
+# four-byte big-endian sector number followed by the sector payload.
+_SPOOL_NAME_LEN = struct.Struct('!B')
+_SPOOL_SECTOR = struct.Struct('!I')
+_RESTORE_JOURNAL_HEAD = struct.Struct('!4sI32s')
 
 _TAIL_QUOTA_MIN_BYTES = 4096
 _TAIL_QUOTA_MAX_BYTES = 1024 * 1024 * 1024
@@ -67,6 +79,25 @@ class TailQuotaExceeded(DeviceError):
 
     The refusal happens before any staged sector is consumed or any frame is
     prepared, so staging, committed values and epochs are untouched.
+    """
+
+
+class RestoreInvalid(DeviceError):
+    """A pushed restore record is malformed, out of order, or the complete
+    patch fails its declared counts or digest.
+
+    A push-time failure terminates the whole reception immediately; a
+    count/digest failure is reported by the ``commit()`` future.  An invalid
+    patch never changes committed bytes, staging, epochs or readable copies.
+    """
+
+
+class RestoreConflict(DeviceError):
+    """The patch overlaps an ordinary write published after the restore's
+    starting point or an address still holding ordinary staging.
+
+    The refusal happens before the restore touches any durable commit,
+    replica confirmation or quota allowance, and never quarantines a member.
     """
 
 
@@ -210,6 +241,206 @@ class _BackupHandle:
                 self._retained.clear()
                 self._zero_changed.clear()
                 self._group._release_backup(self)
+
+
+class _RestoreHandle:
+    """One producer's online cross-member patch restore.
+
+    Incoming records are streamed straight into per-member spool files in the
+    member image directories, so the complete patch is never held in memory.
+    The handle retains only the declared counts and digest, per-member push
+    counters and the strict-order watermark.  ``commit`` re-reads the spools,
+    which is also what lets a producer discard every batch as soon as
+    ``push`` returns and lets a reopened group finish a decided restore
+    without receiving any batch again.
+    """
+
+    ACTIVE = 'active'      # accepting pushes, or idle between operations
+    WORKING = 'working'    # a commit attempt is running on a queue worker
+    CLOSED = 'closed'      # explicitly abandoned before any decision
+    DONE = 'done'          # durably committed
+    INVALID = 'invalid'    # terminated by an invalid patch or an error
+
+    __slots__ = ('_group', '_id', '_counts', '_digest', '_members',
+                 '_state', '_lock', '_cond', '_files', '_pushed',
+                 '_last_key', '_origin_epoch', '_written', '_decided')
+
+    def __init__(self, group, restore_id, counts, ordered, digest,
+                 spool_files, origin_epoch):
+        self._group = group
+        self._id = restore_id
+        # An independent copy of the declared member -> record counts.
+        self._counts = dict(counts)
+        self._digest = digest
+        self._members = ordered
+        self._state = self.ACTIVE
+        self._lock = Lock()
+        self._cond = Condition(self._lock)
+        self._files = spool_files
+        self._pushed = {name: 0 for name in ordered}
+        self._last_key = None
+        # Per-member epoch at the restore's starting point.
+        self._origin_epoch = dict(origin_epoch)
+        # Sectors published by ordinary flushes after the starting point.
+        # Only mutated under the group lock; the commit request's queue
+        # ordering guarantees the set is frozen while the commit runs.
+        self._written = {name: set() for name in ordered}
+        # Set once the durable group decision for this restore is recorded.
+        self._decided = False
+
+    # ------------------------------------------------------------- lifecycle
+
+    def _release(self):
+        # Called with the handle lock held.  Returning the group slot lets a
+        # later begin_restore proceed; the cond waiters cover a close that
+        # races a commit worker.
+        self._group._release_restore(self)
+        self._cond.notify_all()
+
+    def _terminate(self, state):
+        with self._lock:
+            if self._state != self.ACTIVE:
+                return
+            self._close_files()
+            self._group._delete_restore_spools(self._id, self._members)
+            self._state = state
+            self._release()
+
+    def _close_files(self):
+        files, self._files = self._files, {}
+        for handle in files.values():
+            try:
+                handle.close()
+            except OSError:
+                pass
+
+    def _abandon(self):
+        """Group-close path: drop an undecided reception and its aux data.
+
+        Called only after the request executor has drained, so no commit is
+        running.  A decided-but-unfinished restore keeps its journal and
+        spools for the resolver; every other state releases its aux data.
+        """
+        with self._lock:
+            if self._state in (self.DONE, self.INVALID, self.CLOSED):
+                self._close_files()
+                return
+            if getattr(self, '_decided', False):
+                # The durable decision outlives this open: leave the spool
+                # files and journal in place for reopen reconciliation.
+                self._close_files()
+                return
+            self._close_files()
+            self._group._delete_restore_spools(self._id, self._members)
+            self._state = self.CLOSED
+            self._release()
+
+    # -------------------------------------------------------------- producer
+
+    def _check_live(self):
+        if self._state != self.ACTIVE:
+            raise DeviceError('restore handle is no longer available')
+        if self._group._closed or self._group._closing:
+            raise DeviceError('group is closing')
+
+    def push(self, records):
+        if not isinstance(records, (list, tuple)) or not 1 <= len(records) <= _MAX_PUSH_BATCH:
+            raise ValueError('push expects a batch of 1 to 32 records')
+        group = self._group
+        with self._lock:
+            # A handle that is not actively receiving (a commit is running,
+            # the handle ended, or the group is closing) is rejected without
+            # touching the spool files, which a running commit may be reading.
+            self._check_live()
+            touched = set()
+            try:
+                for item in records:
+                    if not isinstance(item, (list, tuple)) or len(item) != 3:
+                        raise RestoreInvalid(
+                            'each record must be a (member, sector, body) tuple')
+                    member, sector, body = item
+                    if not isinstance(member, str) or member not in self._counts:
+                        raise RestoreInvalid(
+                            'record member is not part of the restore')
+                    if type(sector) is not int or not 0 <= sector < group._sectors:
+                        raise RestoreInvalid('record sector is out of bounds')
+                    if not isinstance(body, bytes) or len(body) != group._sector_size:
+                        raise RestoreInvalid(
+                            'record body must be one complete sector')
+                    key = (member, sector)
+                    if self._last_key is not None and key <= self._last_key:
+                        raise RestoreInvalid(
+                            'records must be strictly increasing by (member, sector)')
+                    if self._pushed[member] >= self._counts[member]:
+                        raise RestoreInvalid(
+                            'member received more records than declared')
+                    name_bytes = member.encode('ascii')
+                    entry = (_SPOOL_NAME_LEN.pack(len(name_bytes)) + name_bytes
+                             + _SPOOL_SECTOR.pack(sector) + body)
+                    self._files[member].write(entry)
+                    touched.add(member)
+                    self._pushed[member] += 1
+                    self._last_key = key
+                for member in touched:
+                    self._files[member].flush()
+            except RestoreInvalid:
+                # Malformed input ends the whole reception immediately.
+                # (RestoreInvalid is an OSError subclass, so it must be
+                # caught before the generic persistence-fault handler.)
+                self._close_files()
+                group._delete_restore_spools(self._id, self._members)
+                self._state = self.INVALID
+                self._release()
+                raise
+            except OSError as exc:
+                # A persistence fault terminates the reception; no valid
+                # record beyond the fault can be trusted.
+                self._close_files()
+                group._delete_restore_spools(self._id, self._members)
+                self._state = self.INVALID
+                self._release()
+                raise DeviceError(str(exc)) from exc
+        return None
+
+    def commit(self):
+        with self._lock:
+            self._check_live()
+            if self._state != self.ACTIVE:
+                raise DeviceError('restore handle is no longer available')
+        return self._group._accept(self._members,
+                                   self._group._do_restore_commit, self)
+
+    def close(self):
+        with self._lock:
+            if self._state == self.WORKING:
+                self._cond.wait_for(lambda: self._state != self.WORKING)
+            if self._state == self.ACTIVE:
+                self._close_files()
+                self._group._delete_restore_spools(self._id, self._members)
+                self._state = self.CLOSED
+                self._release()
+
+    # ------------------------------------------------------------ spool reads
+
+    def _iter_spool(self, member):
+        """Yield ``(sector, body, raw)`` tuples from one member's spool.
+
+        ``raw`` is the exact digest-input byte span of the record, so callers
+        can verify the declared digest without copying the payload again.
+        """
+        yield from self._group._iter_spool_path(
+            self._group._spool_path(self._id, member), member)
+
+    def _iter_spool_batches(self, member, limit=_MAX_PUSH_BATCH):
+        """Stream one member's spool in bounded batches for commit time."""
+        batch = []
+        for sector, body, raw in self._iter_spool(member):
+            batch.append((sector, body, raw))
+            if len(batch) >= limit:
+                yield batch
+                batch = []
+        if batch:
+            yield batch
 
 
 class Device:
@@ -465,7 +696,7 @@ class DeviceGroup:
     def __init__(self, members, *, state_dir, sectors, sector_size,
                  queue_limit=32, on_checkpoint=None, mirror=None,
                  on_mirror_checkpoint=None, tail_quota=None,
-                 on_reclaim_checkpoint=None):
+                 on_reclaim_checkpoint=None, on_restore_checkpoint=None):
         if not isinstance(members, dict) or not 1 <= len(members) <= _MAX_MEMBERS:
             raise ValueError('members must be a mapping of 1 to 8 names')
         names, paths = [], []
@@ -491,6 +722,8 @@ class DeviceGroup:
             raise ValueError('on_mirror_checkpoint must be callable')
         if on_reclaim_checkpoint is not None and not callable(on_reclaim_checkpoint):
             raise ValueError('on_reclaim_checkpoint must be callable')
+        if on_restore_checkpoint is not None and not callable(on_restore_checkpoint):
+            raise ValueError('on_restore_checkpoint must be callable')
         quota_member, quota_limit = None, None
         if tail_quota is not None:
             if not isinstance(tail_quota, (list, tuple)) or len(tail_quota) != 2:
@@ -532,6 +765,13 @@ class DeviceGroup:
         self._mirror_path = mirror_path
         self._on_mirror_checkpoint = on_mirror_checkpoint
         self._on_reclaim_checkpoint = on_reclaim_checkpoint
+        self._on_restore_checkpoint = on_restore_checkpoint
+        # The single unfinished online restore for this group open, plus the
+        # id counter for naming its auxiliary spool files.  The slot is held
+        # from begin_restore until the handle ends; pushes and the wait for
+        # the next batch never occupy a group queue slot.
+        self._restore = None
+        self._restore_seq = 0
         # At most one member carries a tail quota.  ``meter`` is the quota
         # accounting of the post-protected-prefix tail: every admitted
         # non-empty barrier charges the contract's append-space estimate
@@ -609,6 +849,7 @@ class DeviceGroup:
             self._open_mirror()
             self._recover()
             self._resolve_mirror_journal()
+            self._resolve_restore()
         except BaseException:
             self._executor.shutdown(wait=False)
             if self._mirror_executor is not None:
@@ -1852,6 +2093,599 @@ class DeviceGroup:
             if handle._overflowed():
                 handle._terminate(_BackupHandle.OVERFLOW)
 
+    # ----------------------------------------------------------- restore API
+
+    def begin_restore(self, counts, digest):
+        """Begin an online cross-member patch restore.
+
+        The request enters the ordinary group queue over the members named in
+        ``counts``.  When it reaches the front it records this restore's
+        starting point and returns a handle; the request leaves the queue
+        immediately, so pushing batches and waiting for the next batch never
+        hold a queue slot or a member lock.  At most one restore may be
+        unfinished per group -- a request whose turn arrives with the slot
+        occupied fails its future with ``DeviceBusy``.
+        """
+        if not isinstance(counts, dict) or not 1 <= len(counts) <= _MAX_MEMBERS:
+            raise ValueError('counts must be a mapping of 1 to 8 members')
+        total_records = 0
+        total_payload = 0
+        for name, count in counts.items():
+            self._check_member(name)
+            if type(count) is not int or not 0 < count <= self._sectors:
+                raise ValueError('each restore count must be a positive integer '
+                                 'no larger than the member sector count')
+            total_records += count
+            total_payload += count * self._sector_size
+        if len(counts) != len(set(counts)):
+            raise ValueError('duplicate member in restore counts')
+        if total_records > _MAX_RESTORE_RECORDS:
+            raise ValueError('a restore may contain at most 16384 records')
+        if total_payload > _MAX_RESTORE_PAYLOAD:
+            raise ValueError('a restore payload may be at most 16 MiB')
+        if not isinstance(digest, bytes) or len(digest) != 32:
+            raise ValueError('digest must be exactly 32 SHA-256 bytes')
+        ordered = tuple(sorted(counts))
+        return self._accept(ordered, self._do_begin_restore,
+                            ordered, counts, digest)
+
+    def _spool_path(self, restore_id, member):
+        return (self._paths[member].parent
+                / f'{_RESTORE_SPOOL_PREFIX}{restore_id:08d}-{member}{_RESTORE_SPOOL_SUFFIX}')
+
+    def _delete_restore_spools(self, restore_id, members):
+        for member in members:
+            path = self._spool_path(restore_id, member)
+            try:
+                os.unlink(str(path))
+            except FileNotFoundError:
+                pass
+            except OSError:
+                pass
+        for member in members:
+            _fsync_dir(self._paths[member].parent)
+
+    def _release_restore(self, handle):
+        with self._lock:
+            if self._restore is handle:
+                self._restore = None
+            self._cond.notify_all()
+
+    def _do_begin_restore(self, ordered, counts, digest):
+        with self._lock:
+            if set(ordered) & self._failed:
+                raise DeviceError('member requires reopen after failed barrier')
+            if self._restore is not None:
+                raise DeviceBusy('a restore is already in progress')
+            restore_id = self._restore_seq
+            self._restore_seq += 1
+            origin_epoch = {name: self._epoch[name] for name in ordered}
+        spool_files = {}
+        try:
+            for member in ordered:
+                path = self._spool_path(restore_id, member)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                # Exclusive create: a name collision with leftover auxiliary
+                # data fails loudly instead of silently overwriting it.
+                spool_files[member] = path.open('x+b')
+        except OSError as exc:
+            for handle in spool_files.values():
+                handle.close()
+            self._delete_restore_spools(restore_id, ordered)
+            raise DeviceError(str(exc)) from exc
+        handle = _RestoreHandle(self, restore_id, counts, ordered, digest,
+                                spool_files, origin_epoch)
+        with self._lock:
+            # Re-check under the lock: nothing else could have claimed the
+            # slot while the files were opened because the queue serializes
+            # requests touching these members and the slot is single.
+            if self._restore is not None:
+                handle._close_files()
+                self._delete_restore_spools(restore_id, ordered)
+                raise DeviceBusy('a restore is already in progress')
+            self._restore = handle
+        return handle
+
+    def _do_restore_commit(self, handle):
+        members = handle._members
+        # A commit attempt occupies the handle; a normal failure or success
+        # ends it, while the retryable quota refusal leaves it active.
+        with handle._lock:
+            if handle._state != _RestoreHandle.ACTIVE:
+                raise DeviceError('restore handle is no longer available')
+            handle._state = _RestoreHandle.WORKING
+        try:
+            result = self._run_restore_commit(handle)
+        except TailQuotaExceeded:
+            # Retryable: the complete patch stays in the handle and spools.
+            with handle._lock:
+                handle._state = _RestoreHandle.ACTIVE
+                handle._cond.notify_all()
+            raise
+        except BaseException:
+            decided = getattr(handle, '_decided', False)
+            with handle._lock:
+                handle._close_files()
+                # After the durable decision the spools must survive for
+                # reopen replay; before it, the aux data is released.
+                if not decided:
+                    self._delete_restore_spools(handle._id, members)
+                handle._state = _RestoreHandle.INVALID
+                self._release_restore(handle)
+                handle._cond.notify_all()
+            raise
+        with handle._lock:
+            handle._close_files()
+            self._delete_restore_spools(handle._id, members)
+            handle._state = _RestoreHandle.DONE
+            self._release_restore(handle)
+            handle._cond.notify_all()
+        return result
+
+    def _run_restore_commit(self, handle):
+        members = handle._members
+        sector_size = self._sector_size
+
+        # 1. Validate declared counts and recompute the digest straight from
+        # the spool files, streaming one batch at a time so the complete
+        # patch is never resident.  Only the address set per member is kept;
+        # the payloads stay on disk until each frame is written.
+        hasher = sha256()
+        addresses = {}
+        for member in members:
+            count = 0
+            sectors = []
+            last_sector = -1
+            for sector, _body, raw in handle._iter_spool(member):
+                hasher.update(raw)
+                if sector <= last_sector:
+                    raise RestoreInvalid('restore spool is not strictly increasing')
+                sectors.append(sector)
+                last_sector = sector
+                count += 1
+            if count != handle._counts[member]:
+                raise RestoreInvalid(
+                    f'member {member} restore count {count} does not match '
+                    f'declared {handle._counts[member]}')
+            addresses[member] = sectors
+        if hasher.digest() != handle._digest:
+            raise RestoreInvalid('restore digest does not match the patch')
+
+        # 2. Conflict check against foreground writes since the starting
+        # point.  Published ordinary flushes and still-staged ordinary writes
+        # both reject the whole restore before anything durable is touched.
+        with self._lock:
+            if set(members) & self._failed:
+                raise DeviceError('member requires reopen after failed barrier')
+            for member in members:
+                written = handle._written[member]
+                staged = self._pending[member]
+                for sector in addresses[member]:
+                    if sector in written or sector in staged:
+                        raise RestoreConflict(
+                            f'restore address {member}/{sector} was written '
+                            'after the restore starting point or is still staged')
+
+        # 3. Tail-quota admission, after validation and conflict judgment but
+        # before persistence begins, using the contract append allowance.
+        quota_charge = None
+        if self._quota is not None and self._quota['member'] in members:
+            q = self._quota
+            need = self._quota_append_need(handle._counts[q['member']],
+                                           sector_size)
+            with self._lock:
+                if q['meter'] + need > q['limit']:
+                    raise TailQuotaExceeded(
+                        f"member {q['member']} tail quota "
+                        f"{q['limit']} bytes exceeded")
+            quota_charge = (q['member'], need)
+
+        # 4. Evict mirrored restore addresses from the confirmed set before
+        # the prepare frames, exactly like an ordinary barrier.
+        mirror = self._mirror_member
+        dirtied = ()
+        if mirror is not None and mirror in members:
+            dirtied = tuple(addresses[mirror])
+            with self._lock:
+                self._mirror_dirty.update(dirtied)
+                removed = False
+                for sector in dirtied:
+                    if sector in self._mirror_confirmed:
+                        self._mirror_confirmed.discard(sector)
+                        removed = True
+                if removed:
+                    self._persist_mirror_map()
+
+        changed = members
+        prepared_digests = None
+        prepare_offsets = {name: self._offset[name] for name in members}
+        try:
+            # 5. Persist the restore decision journal, then prepare every
+            # member frame from the spool so the decision can be replayed on
+            # reopen without any batch being sent again.
+            self._write_restore_journal(handle)
+            prepared_digests = self._prepare_restore(handle, addresses)
+            if self._on_restore_checkpoint is not None:
+                try:
+                    self._on_restore_checkpoint('after_prepare', changed)
+                except Exception as exc:
+                    if isinstance(exc, OSError):
+                        raise DeviceError(str(exc)) from exc
+                    raise DeviceError(f'restore checkpoint failed: {exc}') from exc
+            # 6. The group log makes the decision durable; every involved
+            # member advances exactly one epoch.
+            self._decide(changed)
+            handle._decided = True
+            if self._on_restore_checkpoint is not None:
+                try:
+                    self._on_restore_checkpoint('after_decision', changed)
+                except Exception as exc:
+                    if isinstance(exc, OSError):
+                        raise DeviceError(str(exc)) from exc
+                    raise DeviceError(f'restore checkpoint failed: {exc}') from exc
+            self._commit_trailers(changed, prepared_digests)
+        except BaseException:
+            if dirtied:
+                with self._lock:
+                    self._mirror_dirty.difference_update(dirtied)
+            if not getattr(handle, '_decided', False):
+                # Before the decision: discard the prepared frames so the old
+                # committed bytes and epochs stay serviceable in this group.
+                self._discard_restore_prepare(handle, prepared_digests,
+                                              prepare_offsets)
+                raise
+            # After the decision: only the involved members are poisoned until
+            # reopen, which completes the decided restore from local data.
+            self._mark_failed(changed)
+            raise
+
+        # 7. Publish the new resident view and account against backups,
+        # streaming the payloads a batch at a time.
+        with self._lock:
+            for member in changed:
+                for batch in handle._iter_spool_batches(member):
+                    for sector, body, _raw in batch:
+                        if self._backups:
+                            for backup in list(self._backups):
+                                if member in backup._members:
+                                    backup._note_view(member, sector, body)
+                        self._stable[member][sector] = body
+            for backup in list(self._backups):
+                if backup._overflowed():
+                    backup._terminate(_BackupHandle.OVERFLOW)
+            if quota_charge is not None:
+                qname, need = quota_charge
+                self._quota['meter'] += need
+            if dirtied:
+                self._mirror_dirty.difference_update(dirtied)
+            result = {name: self._epoch[name] for name in members}
+
+        # 8. A mirrored member follows the restore in lockstep through the
+        # same journal/replay guarantee as an ordinary dual-copy barrier.
+        if mirror is not None and mirror in members:
+            try:
+                for batch in handle._iter_spool_batches(mirror):
+                    self._apply_mirror_blocks(
+                        {sector: body for sector, body, _raw in batch})
+            except BaseException:
+                self._mark_failed(changed)
+                raise
+        # The journal and spools have served their purpose on the happy path.
+        self._delete_restore_journal()
+        return result
+
+    # ------------------------------------------------------ restore durable
+
+    def _restore_journal_path(self):
+        return self._state_dir / _RESTORE_JOURNAL_NAME
+
+    def _write_restore_journal(self, handle):
+        """Persist everything reopen needs to finish a decided restore.
+
+        The journal carries the member list, the declared counts, the
+        per-member origin epochs and the patch digest; the payload itself
+        stays in the per-member spool files.  A checksum makes the whole
+        record self-validating and the atomic rename makes its appearance
+        all-or-nothing.  At reopen, a member whose decision-log epoch is
+        still at its origin never decided and the whole reception is
+        discarded; a member one epoch past its origin is reconciled.
+        """
+        parts = [_RESTORE_JOURNAL_HEAD.pack(
+            _RESTORE_MAGIC, len(handle._members), handle._digest)]
+        for member in handle._members:
+            name = member.encode('ascii')
+            parts.append(_SPOOL_NAME_LEN.pack(len(name)))
+            parts.append(name)
+            parts.append(struct.pack('!I', handle._counts[member]))
+            parts.append(struct.pack('!I', handle._origin_epoch[member]))
+        body = b''.join(parts)
+        record = body + sha256(body).digest()
+        self._atomic_write_state(self._restore_journal_path(), record)
+
+    def _read_restore_journal(self):
+        path = self._restore_journal_path()
+        try:
+            data = path.read_bytes()
+        except OSError as exc:
+            raise DeviceError('restore journal is unreadable') from exc
+        if len(data) < _RESTORE_JOURNAL_HEAD.size + 32:
+            raise DeviceError('restore journal is corrupt')
+        body, outer = data[:-32], data[-32:]
+        if sha256(body).digest() != outer:
+            raise DeviceError('restore journal is corrupt')
+        magic, count, digest = _RESTORE_JOURNAL_HEAD.unpack_from(body, 0)
+        if magic != _RESTORE_MAGIC or not 1 <= count <= _MAX_MEMBERS:
+            raise DeviceError('restore journal is corrupt')
+        pos = _RESTORE_JOURNAL_HEAD.size
+        members, counts, origins = [], {}, {}
+        for _ in range(count):
+            if pos + 1 > len(body):
+                raise DeviceError('restore journal is corrupt')
+            name_len = body[pos]
+            pos += 1
+            name = body[pos:pos + name_len]
+            pos += name_len
+            if pos + 8 > len(body):
+                raise DeviceError('restore journal is corrupt')
+            declared = struct.unpack_from('!I', body, pos)[0]
+            origin = struct.unpack_from('!I', body, pos + 4)[0]
+            pos += 8
+            if len(name) != name_len or not 0 < declared <= self._sectors:
+                raise DeviceError('restore journal is corrupt')
+            member = name.decode('ascii')
+            if member not in self._epoch or member in counts:
+                raise DeviceError('restore journal does not match group members')
+            members.append(member)
+            counts[member] = declared
+            origins[member] = origin
+        if pos != len(body):
+            raise DeviceError('restore journal is corrupt')
+        return tuple(members), counts, origins, digest
+
+    def _delete_restore_journal(self):
+        try:
+            os.unlink(str(self._restore_journal_path()))
+        except FileNotFoundError:
+            pass
+        _fsync_dir(self._state_dir)
+
+    def _prepare_restore(self, handle, addresses):
+        """Append one GRP1 prepare frame per involved member from the spools.
+
+        Mirrors ``_prepare`` but streams the payloads from the spool rather
+        than relying on resident patch bytes, so a prepared frame is fully
+        reconstructible from local auxiliary data after a process exit and
+        the working set never grows with the patch size.
+        """
+        digests = {}
+        for member in handle._members:
+            count = len(addresses[member])
+            epoch = self._epoch[member] + 1
+            header = FRAME.pack(_GROUP_MAGIC, epoch, count)
+            chain = sha256(header)
+            frame_len = FRAME.size + count * (ADDRESS.size + self._sector_size) + 32
+            if self._quota is None or member != self._quota['member']:
+                self._maybe_compact_member(member, frame_len)
+            image = self._files[member]
+            image.seek(self._offset[member])
+            image.write(header)
+            for sector, body, _raw in handle._iter_spool(member):
+                entry = ADDRESS.pack(sector) + body
+                image.write(entry)
+                chain.update(entry)
+            digest = chain.digest()
+            image.write(digest)
+            image.flush()
+            os.fsync(image.fileno())
+            self._offset[member] = image.tell()
+            digests[member] = (epoch, digest)
+        return digests
+
+    def _discard_restore_prepare(self, handle, prepared_digests,
+                                 prepare_offsets):
+        """Roll back an undecided prepare so the old bytes stay serviceable."""
+        if prepared_digests is None:
+            self._delete_restore_journal()
+            return
+        for member in handle._members:
+            start = prepare_offsets[member]
+            image = self._files[member]
+            image.seek(start)
+            image.truncate()
+            image.flush()
+            os.fsync(image.fileno())
+            image.seek(start)
+            self._offset[member] = start
+        self._delete_restore_journal()
+
+    def _load_restore_spool(self, restore_id, member, count, digest_state):
+        """Validate one spool during reopen and return its sector blocks."""
+        path = self._spool_path(restore_id, member)
+        blocks = {}
+        last_sector = -1
+        seen = 0
+        for sector, body, raw in self._iter_spool_path(path, member):
+            digest_state['hasher'].update(raw)
+            if sector <= last_sector or sector in blocks:
+                raise DeviceError('restore spool is corrupt')
+            blocks[sector] = body
+            last_sector = sector
+            seen += 1
+        if seen != count:
+            raise DeviceError('restore spool is missing records')
+        return blocks
+
+    def _iter_spool_path(self, path, member):
+        sector_size = self._sector_size
+        with path.open('rb') as handle:
+            while True:
+                head = handle.read(_SPOOL_NAME_LEN.size)
+                if not head:
+                    return
+                if len(head) != _SPOOL_NAME_LEN.size:
+                    raise DeviceError('restore spool is truncated')
+                name_len = _SPOOL_NAME_LEN.unpack(head)[0]
+                rest = handle.read(name_len + _SPOOL_SECTOR.size + sector_size)
+                if len(rest) != name_len + _SPOOL_SECTOR.size + sector_size:
+                    raise DeviceError('restore spool is truncated')
+                if rest[:name_len] != member.encode('ascii'):
+                    raise DeviceError('restore spool is corrupt')
+                sector = _SPOOL_SECTOR.unpack_from(rest, name_len)[0]
+                if sector >= self._sectors:
+                    raise DeviceError('restore spool sector is out of bounds')
+                body = rest[name_len + _SPOOL_SECTOR.size:]
+                yield sector, body, head + rest
+
+    def _resolve_restore(self):
+        """Finish or discard restore auxiliary material at group open.
+
+        Runs after member-frame and decision-log recovery, which already
+        parse and seal ordinary ``GRP1`` frames against the decision log.
+        This resolver only owns the restore-specific auxiliary data:
+
+        * a journal whose decision never reached the group log is an
+          abandoned reception -- member recovery has already truncated its
+          undecided prepare frames, so the spools and journal are removed and
+          the old committed bytes/epochs remain;
+        * a decided restore whose frames member recovery already adopted
+          (sealed trailer, or a prepared frame sealed from the log) just
+          needs its resident view reconciled and aux data removed;
+        * a decided restore whose member frame was never prepared is written
+          from the spools now, advancing the member exactly once.
+        No batch ever has to be re-sent by the producer.
+        """
+        for stray in (_RESTORE_JOURNAL_NAME + '.tmp',):
+            try:
+                os.unlink(str(self._state_dir / stray))
+            except FileNotFoundError:
+                pass
+        journal_path = self._restore_journal_path()
+        if not journal_path.exists():
+            # No durable decision: drop spool material from an interrupted
+            # before-decision reception or an abandoned handle at close.
+            self._sweep_restore_spools()
+            return
+        members, counts, origins, digest = self._read_restore_journal()
+        log_epochs = self._log_decided_epochs()
+        # Classify each member against its recorded origin epoch.  A member
+        # whose decision-log epoch is still the origin never decided (an
+        # exit before the group decision); one epoch past the origin is the
+        # decided restore, whether or not member recovery has already adopted
+        # its frame.
+        decided_members = []
+        orphan_members = []
+        for member in members:
+            origin = origins[member]
+            decided_epoch = log_epochs[member]
+            if decided_epoch >= origin + 1:
+                decided_members.append(member)
+            else:
+                orphan_members.append(member)
+        if orphan_members and decided_members:
+            raise DeviceError(
+                'restore journal does not match the group decision log')
+        if orphan_members:
+            # Interrupted before the group decision: release all aux data.
+            restore_id = self._find_restore_id(members[0])
+            self._delete_restore_journal()
+            self._delete_restore_spools(restore_id, members)
+            return
+        restore_id = self._find_restore_id(members[0])
+        hasher = sha256()
+        spool_blocks = {}
+        for member in members:
+            spool_blocks[member] = self._load_restore_spool(
+                restore_id, member, counts[member], {'hasher': hasher})
+        if hasher.digest() != digest:
+            raise DeviceError('restore spool does not match its journal digest')
+        for member in members:
+            current = self._epoch[member]
+            decided_epoch = log_epochs[member]
+            if decided_epoch == current:
+                # Member recovery already adopted the restore frame; make the
+                # resident view match the decision exactly.
+                self._stable[member].update(spool_blocks[member])
+            elif decided_epoch == current + 1:
+                # The decision is durable but no frame reached the image:
+                # install it deterministically from the local spool.
+                self._install_restore_member(member, spool_blocks[member],
+                                             decided_epoch)
+            else:
+                raise DeviceError(
+                    f'member {member} restore state does not match decision log')
+        self._delete_restore_journal()
+        self._delete_restore_spools(restore_id, members)
+
+    def _log_decided_epochs(self):
+        decided = {name: 0 for name in self._names}
+        log = self._log_file
+        log.seek(0)
+        prev = b'\x00' * 32
+        while True:
+            header = log.read(FRAME.size)
+            if not header:
+                return decided
+            magic, _seq, count = FRAME.unpack(header)
+            if magic != _LOG_MAGIC or count != len(self._names):
+                raise DeviceError('invalid group decision log header')
+            epoch_bytes = log.read(count * 4)
+            digest = log.read(32)
+            if len(epoch_bytes) < count * 4 or len(digest) < 32:
+                raise DeviceError('truncated group decision log')
+            if sha256(prev + header + epoch_bytes).digest() != digest:
+                raise DeviceError('corrupt group decision log')
+            epochs = struct.unpack('!%dI' % count, epoch_bytes)
+            for name, epoch in zip(self._names, epochs):
+                decided[name] = epoch
+            prev = digest
+
+    def _find_restore_id(self, member):
+        for path in sorted(self._paths[member].parent.glob(
+                f'{_RESTORE_SPOOL_PREFIX}*{_RESTORE_SPOOL_SUFFIX}')):
+            middle = path.name[len(_RESTORE_SPOOL_PREFIX):
+                               -len(_RESTORE_SPOOL_SUFFIX)]
+            rid_text, _sep, member_name = middle.partition('-')
+            if member_name == member:
+                try:
+                    return int(rid_text)
+                except ValueError:
+                    continue
+        raise DeviceError('restore spool is missing')
+
+    def _sweep_restore_spools(self):
+        seen = set()
+        for name in self._names:
+            directory = self._paths[name].parent
+            for path in directory.glob(f'{_RESTORE_SPOOL_PREFIX}*{_RESTORE_SPOOL_SUFFIX}'):
+                if path in seen:
+                    continue
+                seen.add(path)
+                try:
+                    os.unlink(str(path))
+                except FileNotFoundError:
+                    pass
+            _fsync_dir(directory)
+
+    def _install_restore_member(self, member, blocks, frame_epoch):
+        """Write and seal a restore frame when only the decision survived."""
+        image = self._files[member]
+        header = FRAME.pack(_GROUP_MAGIC, frame_epoch, len(blocks))
+        chain = sha256(header)
+        image.seek(self._offset[member])
+        image.write(header)
+        for sector in sorted(blocks):
+            entry = ADDRESS.pack(sector) + blocks[sector]
+            image.write(entry)
+            chain.update(entry)
+        digest = chain.digest()
+        image.write(digest)
+        image.write(TRAILER.pack(_GROUP_MAGIC, frame_epoch, digest))
+        image.flush()
+        os.fsync(image.fileno())
+        self._offset[member] = image.tell()
+        self._stable[member].update(blocks)
+        self._epoch[member] = frame_epoch
+
     def _do_flush(self, names, require_mirror):
         mirror = self._mirror_member
         quota_charge = None
@@ -1925,6 +2759,14 @@ class DeviceGroup:
             # Account against backup reserves against the post-barrier view
             # before the new bytes become the resident committed state.
             self._apply_view_to_backups(changed, snapshots)
+            # An online restore conflicts if an ordinary flush published any
+            # of its addresses after the restore's starting point; repeated
+            # overwrites, including A->B->A, all count as written.
+            if self._restore is not None:
+                restore = self._restore
+                for name in changed:
+                    if name in restore._written:
+                        restore._written[name].update(snapshots[name].keys())
             for name in changed:
                 self._stable[name].update(snapshots[name])
             if quota_charge is not None:
@@ -2329,6 +3171,12 @@ class DeviceGroup:
         with self._lock:
             for handle in list(self._backups):
                 handle._terminate(_BackupHandle.FAILED)
+        # An in-flight restore request has already drained with the executor:
+        # abandon an undecided reception (its spools are released), then let
+        # the resolver finish any durable decision before members are
+        # finalized so a clean shutdown leaves no auxiliary data behind.
+        if self._restore is not None:
+            self._restore._abandon()
         try:
             if self._quota is not None:
                 qname = self._quota['member']
@@ -2336,6 +3184,7 @@ class DeviceGroup:
                     # Complete a decided reclaim left by a failed after_commit
                     # callback before the close-time rewrite runs.
                     self._resolve_reclaim_decision(qname)
+            self._resolve_restore()
             for name in self._names:
                 if name in self._files:
                     self._finalize_member(name)

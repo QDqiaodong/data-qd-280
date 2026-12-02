@@ -240,6 +240,118 @@ with DeviceGroup(members, state_dir=tmp / 'state', sectors=16,
     # which completes the decided shortening before requests resume.
 ```
 
+### Online cross-member patch restore
+
+`begin_restore(counts, digest)` starts an online restore of a known-damaged
+set of sectors, for example the data on `east` together with the matching
+index on `west`. The request enters the ordinary group queue over the
+members named in `counts` (a mapping of 1–8 valid member names to positive
+record counts, at most the member's sector count each, 16384 records and
+16 MiB of payload in total); when it reaches the front it records the
+restore's starting point and returns a handle, leaving the queue
+immediately. At most one restore may be unfinished per group — a request
+whose turn arrives while the slot is occupied fails its future with
+`DeviceBusy`. Argument errors raise `ValueError` synchronously.
+
+A single producer streams the patch with synchronous
+`handle.push(records)` calls, each a batch of 1–32
+`(member, sector, body)` tuples of complete in-bounds sector bytes. The
+whole patch must be strictly increasing by `(member, sector)`, across
+batches too; an explicit all-zero sector is a legitimate record. Each
+record's digest-input bytes are, in order, one byte of member-name length,
+the ASCII member name, the four-byte big-endian sector number, and the
+sector payload — the SHA-256 over those concatenated spans is the `digest`
+passed to `begin_restore`. Pushed bytes go straight into per-member spool
+files next to the member images, so the complete patch is never held in
+memory and a producer may discard each batch as soon as `push` returns;
+waiting for the next batch holds no queue slot and no member lock. A
+malformed, out-of-bounds, duplicate, out-of-order or over-count record
+terminates the whole reception with `RestoreInvalid` (a `DeviceError`).
+
+`handle.commit()` runs back through the group queue in member order. It
+re-reads the spools to verify the declared per-member counts and the digest,
+then rejects the whole patch with `RestoreConflict` if any target address
+was published by an ordinary flush after the starting point (an A→B→A cycle
+counts as written) or still holds ordinary staging. Barriers that only wrote
+other addresses may advance a member's epoch without conflicting. Only after
+those judgments, and the optional tail-quota admission, does it persist
+anything: every involved member advances exactly one epoch and the whole
+patch publishes atomically, so a `read_many` sees either the pre-restore or
+the fully-restored view — a restore can be larger than the 32-sector staging
+limit and never exposes partial data. A missing-count or digest mismatch
+fails the `commit()` future with `RestoreInvalid`; an invalid patch never
+changes committed bytes, staging, epochs or readable copies. Non-patch
+committed bytes, ordinary staging on other addresses, point-in-time backups
+and mirror confirmations of uninvolved addresses are all preserved.
+
+`handle.close()` is idempotent and abandons an unfinished reception,
+returning the single restore slot and deleting its auxiliary data. Handles
+are valid only for the group open that created them; after the handle ends,
+`push` or `commit` raise `DeviceError`. A `TailQuotaExceeded` refusal (or a
+queue-full `DeviceBusy`/cancelled wait) is retryable with the same handle —
+the validated patch stays in the spools and a retry still judges conflicts
+from the original starting point; any other commit outcome ends the handle.
+
+```python
+import hashlib
+from device import DeviceGroup, RestoreConflict, RestoreInvalid
+
+def patch_digest(records):
+    hasher = hashlib.sha256()
+    for member, sector, body in records:
+        name = member.encode('ascii')
+        hasher.update(bytes([len(name)]))      # one-byte name length
+        hasher.update(name)                    # ASCII member name
+        hasher.update(sector.to_bytes(4, 'big'))  # 4-byte BE sector
+        hasher.update(body)                    # complete sector payload
+    return hasher.digest()
+
+with DeviceGroup(members, state_dir=f'{tmp}/state',
+                 sectors=64, sector_size=4096) as group:
+    records = [('east', 0, east_sector_0), ('east', 7, east_sector_7),
+               ('west', 0, west_sector_0)]
+    counts = {'east': 2, 'west': 1}
+    handle = group.begin_restore(counts, patch_digest(records)).result()
+    for i in range(0, len(records), 32):
+        handle.push(records[i:i + 32])        # batches may pause freely
+    try:
+        epochs = handle.commit().result()     # {'east': N+1, 'west': M+1}
+    except RestoreConflict:
+        # A foreground write touched a target address after the starting
+        # point (or one is still staged). Nothing was changed: reconcile the
+        # foreground state and take a fresh patch/handle rather than retrying.
+        handle.close()
+    except RestoreInvalid:
+        # Counts or digest did not match the received bytes; the patch never
+        # reached any member, so request a corrected patch and start over.
+        handle.close()
+```
+
+`on_restore_checkpoint(stage, names)` (names sorted) fires once at
+`after_prepare`, when local data is sufficient to decide but nothing is
+durable yet, and once at `after_decision`, when the patch is irrevocably
+decided but the caller has not seen success. The callback may wait, raise
+`OSError`, or end the process; while it waits, members with no part in the
+restore keep reading, writing and committing. An `OSError` (or exit) before
+the decision leaves the old committed bytes and epochs intact, ordinary
+staging stays usable in the same open group, and a fresh handle can receive
+again. An `OSError` after the decision fails the future with `DeviceError`
+and quarantines only the involved members until reopen; reopening the same
+group finishes every involved member deterministically from the local spool
+and journal — no batch has to be re-sent, each member advances exactly once,
+and reopening again never republishes. Other members' confirmed commits are
+retained in both kinds of interruption, and a clean shutdown leaves plain
+`BLK1` images that the standalone `Device` can read.
+
+```python
+# After a post-decision failure/exit, just reopen with the same config;
+# the decided restore is completed from local auxiliary data.
+with DeviceGroup(members, state_dir=f'{tmp}/state',
+                 sectors=64, sector_size=4096) as reopened:
+    assert reopened.read_committed('east', 0).result() == east_sector_0
+    print(reopened.flush(['east', 'west']).result())   # epochs moved once
+```
+
 ### Errors and reopening
 
 If persistence or a checkpoint callback raises `OSError`, the barrier future raises `DeviceError` and the selected members enter a recovery-pending state. Every later request touching those members fails with `DeviceError` until the group is reopened; requests on the remaining members keep working, and members not involved in the failed barrier are not quarantined.
@@ -273,6 +385,7 @@ python3 -m venv .venv
 .venv/bin/python -B -m unittest -v
 .venv/bin/python -B demo.py
 .venv/bin/python -B tail_quota_demo.py
+.venv/bin/python -B restore_demo.py
 ```
 
 ```text
